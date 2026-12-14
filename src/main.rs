@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use waddle::blame::{self, Blame, Cause};
 use waddle::broken::Broken;
+use waddle::config::Config;
 use waddle::containers::{self, Image};
 use waddle::coverage::{self, Test};
 use waddle::diff::{self, Change, Effect};
@@ -111,10 +112,11 @@ enum Command {
         /// Leave out the steps
         #[arg(short, long)]
         summary: bool,
-        /// List every affected output
+        /// List every affected output and test
         #[arg(short, long)]
         all: bool,
-        /// Print only the commands that run the relevant tests
+        /// Print only the commands that run the relevant tests, or the tests
+        /// themselves with `--json`
         #[arg(long)]
         tests: bool,
     },
@@ -216,6 +218,7 @@ fn run(cli: Cli) -> Result<bool> {
         Some(dir) => dir.canonicalize()?,
         None => find_root(&std::env::current_dir()?)?,
     };
+    let config = Config::load(&root)?;
     let disk = || -> Result<Repo> {
         let repo = Repo::from_disk(&root)?;
         warn_skipped(&repo);
@@ -329,7 +332,7 @@ fn run(cli: Cli) -> Result<bool> {
             Ok(true)
         }
         Command::Diff { revisions, min } => {
-            let diff = Diff::new(&root, &revisions, min)?;
+            let diff = Diff::new(&root, &config, &revisions, min)?;
             if cli.json {
                 emit(
                     json!({"changes": diff.changes_json(false), "broken": diff.broken_json(), "notCompared": diff.not_compared()}),
@@ -370,14 +373,16 @@ fn run(cli: Cli) -> Result<bool> {
                     defs: [(id, Taint::All)].into(),
                     ..Seeds::default()
                 };
-                Impact::new(&disk_repo, seeds, None)
+                Impact::new(&disk_repo, &config, seeds, None)
             } else {
-                made = Diff::new(&root, diff.as_deref().unwrap_or("HEAD"), min)?;
+                made = Diff::new(&root, &config, diff.as_deref().unwrap_or("HEAD"), min)?;
                 let seeds = diff::seeds(&made.old, &made.new, &made.changes);
-                Impact::new(&made.new, seeds, Some(&made))
+                Impact::new(&made.new, &config, seeds, Some(&made))
             };
-            if tests {
-                for command in report.commands() {
+            if tests && cli.json {
+                emit(report.tests_json());
+            } else if tests {
+                for command in report.commands().values() {
                     println!("{command}");
                 }
             } else if cli.json {
@@ -424,7 +429,7 @@ fn run(cli: Cli) -> Result<bool> {
             Ok(any)
         }
         Command::Blame { output, revisions } => {
-            let diff = Diff::new(&root, &revisions, None)?;
+            let diff = Diff::new(&root, &config, &revisions, None)?;
             let found = why::outputs(&diff.new, &output);
             if found.is_empty() {
                 if !why::outputs(&diff.old, &output).is_empty() {
@@ -452,6 +457,7 @@ fn run(cli: Cli) -> Result<bool> {
                     from,
                     to.as_deref(),
                     &diff.not_compared(),
+                    &config,
                 )?)
             } else {
                 None
@@ -522,7 +528,7 @@ fn run(cli: Cli) -> Result<bool> {
         }
         Command::Tests { missing } => {
             let repo = disk()?;
-            let found = load_tests(&repo);
+            let found = load_tests(&repo, &config);
             let ids: Vec<DefId> = (0..repo.defs.len())
                 .filter(|i| repo.defs[*i].kind.callable())
                 .filter(|i| !missing || found.iter().all(|t| t.target != *i))
@@ -560,7 +566,7 @@ fn run(cli: Cli) -> Result<bool> {
         }
         Command::Graph => {
             let repo = disk()?;
-            let tests = load_tests(&repo);
+            let tests = load_tests(&repo, &config);
             emit(json::graph(&repo, &tests));
             Ok(true)
         }
@@ -580,8 +586,8 @@ fn warn_skipped(repo: &Repo) {
     }
 }
 
-fn load_tests(repo: &Repo) -> Vec<Test> {
-    let (tests, problems) = coverage::load(repo);
+fn load_tests(repo: &Repo, config: &Config) -> Vec<Test> {
+    let (tests, problems) = coverage::load(repo, config);
     for (file, why) in problems {
         eprintln!("{} {file}: {why}", paint(WARN, "warning:"));
     }
@@ -598,10 +604,15 @@ struct Diff {
 }
 
 impl Diff {
-    fn new(root: &std::path::Path, revisions: &str, min: Option<Min>) -> Result<Self> {
+    fn new(
+        root: &std::path::Path,
+        config: &Config,
+        revisions: &str,
+        min: Option<Min>,
+    ) -> Result<Self> {
         let range = range(root, revisions)?;
         let (old, new) = versions(root, &range)?;
-        let mut changes = diff::compare(&old, &new);
+        let mut changes = diff::compare(&old, &new, config);
         if let Some(min) = min {
             diff::keep(&mut changes, min.effect());
         }
@@ -861,7 +872,9 @@ fn describe(old: &Repo, new: &Repo, c: &Change) -> String {
     if matches!(c.status, diff::Status::Renamed | diff::Status::Moved) {
         let o = c.old.expect("a rename has an old side");
         out += &format!("\n  was {}:{}", old.defs[o].file, old.defs[o].name);
-        return out;
+        if let Some(similarity) = c.similarity {
+            out += &format!(" ({:.0}% the same)", similarity * 100.0);
+        }
     }
     for p in &c.parts {
         out += &format!("\n  {}", paint(SECTION, &p.section));
@@ -887,15 +900,19 @@ fn some(names: &[String], n: usize) -> String {
     format!("{} and {} more", names[..n].join(", "), names.len() - n)
 }
 
-fn test_line(t: &Test) -> String {
-    let tags = if t.tags.is_empty() {
+fn tags(t: &Test) -> String {
+    if t.tags.is_empty() {
         String::new()
     } else {
         format!(" [{}]", t.tags.join(", "))
-    };
+    }
+}
+
+fn test_line(t: &Test) -> String {
     format!(
-        "{}{tags}  {}",
+        "{}{}  {}",
         titled("test", &t.name),
+        tags(t),
         paint(PLACE, &t.file)
     )
 }
@@ -1255,7 +1272,7 @@ struct Impact<'a> {
 }
 
 impl<'a> Impact<'a> {
-    fn new(repo: &'a Repo, seeds: Seeds, diff: Option<&'a Diff>) -> Self {
+    fn new(repo: &'a Repo, config: &Config, seeds: Seeds, diff: Option<&'a Diff>) -> Self {
         let sources: BTreeSet<DefId> = seeds
             .defs
             .keys()
@@ -1280,7 +1297,7 @@ impl<'a> Impact<'a> {
                 _ => Vec::new(),
             });
         let exposed = repo.with_callers(sources.iter().copied().chain(untraced));
-        let mut tests = load_tests(repo);
+        let mut tests = load_tests(repo, config);
         let tested = !tests.is_empty();
         tests.retain(|t| exposed.contains(&t.target));
         Impact {
@@ -1293,12 +1310,15 @@ impl<'a> Impact<'a> {
         }
     }
 
-    fn commands(&self) -> Vec<String> {
-        let targets: BTreeSet<DefId> = self.tests.iter().map(|t| t.target).collect();
-        targets
-            .into_iter()
-            .map(|t| coverage::command(self.repo, t))
-            .collect()
+    /// What runs the tests of each target.
+    fn commands(&self) -> BTreeMap<DefId, &str> {
+        let tests = self.tests.iter();
+        tests.map(|t| (t.target, t.command.as_str())).collect()
+    }
+
+    fn tests_json(&self) -> Value {
+        let tests = self.tests.iter();
+        tests.map(|t| json::test(self.repo, t)).collect()
     }
 
     fn json(&self) -> Value {
@@ -1313,7 +1333,7 @@ impl<'a> Impact<'a> {
             }).collect::<Vec<_>>(),
             "entryPoints": self.entries.iter()
                 .map(|(w, f)| json::flow(self.repo, *w, f)).collect::<Vec<_>>(),
-            "tests": self.tests.iter().map(|t| json::test(self.repo, t)).collect::<Vec<_>>(),
+            "tests": self.tests_json(),
             "skipped": json::skipped(self.repo),
         })
     }
@@ -1336,7 +1356,7 @@ impl<'a> Impact<'a> {
                 if !untraced && !removed && diff.broken.is_empty() {
                     println!("\nnothing here should change the results of a step");
                 }
-                self.print_tests();
+                self.print_tests(all);
                 return;
             }
         } else {
@@ -1364,7 +1384,7 @@ impl<'a> Impact<'a> {
         if self.entries.is_empty() {
             println!("\nno workflow in this repo is affected");
         }
-        self.print_tests();
+        self.print_tests(all);
         print_incomplete(self.repo);
     }
 
@@ -1382,6 +1402,8 @@ impl<'a> Impact<'a> {
                     some(&names, 8)
                 );
             }
+        } else if c.effect == Effect::Results && c.new.is_some_and(|n| !self.called(n)) {
+            println!("  {}", paint(WARN, "no workflow here calls it"));
         } else if c.effect == Effect::Results && c.new.is_some() && diff.changes.len() > 1 {
             let reached: Vec<String> = diff
                 .reach(c)
@@ -1400,7 +1422,13 @@ impl<'a> Impact<'a> {
         }
     }
 
-    fn print_tests(&self) {
+    /// Whether a workflow in the repo runs it, or it is a workflow itself.
+    fn called(&self, id: DefId) -> bool {
+        self.repo.defs[id].kind == Kind::Workflow
+            || self.repo.calls.iter().any(|c| c.to == Some(id))
+    }
+
+    fn print_tests(&self, all: bool) {
         if !self.tested {
             return;
         }
@@ -1413,8 +1441,17 @@ impl<'a> Impact<'a> {
                 paint(NAME, "tests that cover this"),
                 self.tests.len()
             );
-            for command in self.commands() {
+            for (target, command) in self.commands() {
                 println!("  {command}");
+                let of = self.tests.iter().filter(|t| t.target == target);
+                let shown = if all { usize::MAX } else { 8 };
+                for t in of.clone().take(shown) {
+                    println!("    {}{}", t.name, tags(t));
+                }
+                let more = of.count().saturating_sub(shown);
+                if more > 0 {
+                    println!("    and {more} more; --all lists them");
+                }
             }
         }
     }

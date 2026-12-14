@@ -7,6 +7,7 @@ use std::rc::Rc;
 use anyhow::Result;
 
 use crate::blame::Cause;
+use crate::config::Config;
 use crate::diff::{self, Change, Effect, Status};
 use crate::model::Kind;
 use crate::repo::{DefId, Repo, git};
@@ -95,6 +96,7 @@ impl History {
         old: &str,
         new: Option<&str>,
         known: &BTreeSet<&String>,
+        config: &Config,
     ) -> Result<Self> {
         let commits = log(root, old, new.unwrap_or("HEAD"))?;
         let mut history = History {
@@ -104,7 +106,7 @@ impl History {
         };
         if new.is_none() {
             let (head, disk) = (Repo::from_git(root, "HEAD")?, Repo::from_disk(root)?);
-            history.add(None, Rc::new(head), Rc::new(disk), known);
+            history.add(None, Rc::new(head), Rc::new(disk), known, config);
         }
         // a parent is usually the next commit
         let mut loaded: HashMap<String, Rc<Repo>> = HashMap::new();
@@ -124,7 +126,7 @@ impl History {
                 },
                 None => Rc::new(Repo::new(root, Vec::new())),
             };
-            history.add(Some(i), before, after, known);
+            history.add(Some(i), before, after, known, config);
         }
         history.commits = commits;
         Ok(history)
@@ -143,8 +145,9 @@ impl History {
         old: Rc<Repo>,
         new: Rc<Repo>,
         known: &BTreeSet<&String>,
+        config: &Config,
     ) {
-        let mut changes = diff::compare(&old, &new);
+        let mut changes = diff::compare(&old, &new, config);
         let unreadable: BTreeSet<&String> = [&old, &new]
             .iter()
             .flat_map(|r| r.skipped.iter().map(|(file, _)| file))
@@ -225,7 +228,7 @@ impl History {
                 }
                 touched |= match c.status {
                     Status::Added | Status::Removed => true,
-                    Status::Moved | Status::Renamed => moves,
+                    Status::Moved | Status::Renamed => moves || matters(c),
                     Status::Modified => matters(c),
                 };
                 keys.extend(before);

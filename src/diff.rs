@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::Serialize;
 
+use crate::config::Config;
 use crate::flow::{Edit, Seeds, Taint};
 use crate::model::{Arg, Def, Kind, Node, NodeKind, Section, sets_resources};
 use crate::repo::{DefId, Repo};
@@ -67,6 +68,9 @@ pub struct Change {
     pub new: Option<DefId>,
     pub parts: Vec<Part>,
     pub effect: Effect,
+    /// The share of lines in common, for one that was renamed or moved and
+    /// edited as well.
+    pub similarity: Option<f64>,
 }
 
 /// The changes in one section.
@@ -98,7 +102,7 @@ pub fn keep(changes: &mut Vec<Change>, least: Effect) {
 
 /// Everything that differs between two versions of a repo, apart from
 /// submodules that only one of them has.
-pub fn compare(old: &Repo, new: &Repo) -> Vec<Change> {
+pub fn compare(old: &Repo, new: &Repo, config: &Config) -> Vec<Change> {
     let key = |d: &Def| (d.file.clone(), d.kind, d.name.clone());
     let index = |r: &Repo| -> BTreeMap<_, DefId> {
         r.defs
@@ -140,27 +144,17 @@ pub fn compare(old: &Repo, new: &Repo) -> Vec<Change> {
             return true;
         };
         let n = added.remove(at);
-        // documentation can differ too
-        let docs = a
-            .kind
-            .callable()
-            .then(|| modified(old, *o, new, n))
-            .flatten();
-        let mut change = docs.unwrap_or(Change {
-            status: Status::Moved,
-            old: Some(*o),
-            new: Some(n),
-            parts: Vec::new(),
-            effect: Effect::Formatting,
-        });
-        change.status = if new.defs[n].name == a.name {
-            Status::Moved
-        } else {
-            Status::Renamed
-        };
-        changes.push(change);
+        changes.push(renamed(old, *o, new, n));
         false
     });
+    // one that was edited as well
+    for (o, n, score) in alike((old, &removed), (new, &added), config) {
+        removed.retain(|x| *x != o);
+        added.retain(|x| *x != n);
+        let mut change = renamed(old, o, new, n);
+        change.similarity = Some(score);
+        changes.push(change);
+    }
     let whole = |status, old, new, def: &Def| Change {
         status,
         old,
@@ -171,6 +165,7 @@ pub fn compare(old: &Repo, new: &Repo) -> Vec<Change> {
         } else {
             Effect::Type
         },
+        similarity: None,
     };
     changes.extend(
         removed
@@ -191,6 +186,92 @@ pub fn compare(old: &Repo, new: &Repo) -> Vec<Change> {
         (def.file.clone(), def.start)
     });
     changes
+}
+
+/// A definition that is now under another name or in another file.
+fn renamed(old: &Repo, o: DefId, new: &Repo, n: DefId) -> Change {
+    let callable = old.defs[o].kind.callable();
+    let edits = callable.then(|| modified(old, o, new, n)).flatten();
+    let status = if old.defs[o].name == new.defs[n].name {
+        Status::Moved
+    } else {
+        Status::Renamed
+    };
+    let mut change = edits.unwrap_or(Change {
+        status,
+        old: Some(o),
+        new: Some(n),
+        parts: Vec::new(),
+        effect: Effect::Formatting,
+        similarity: None,
+    });
+    change.status = status;
+    change
+}
+
+/// Pairs of removed and added tasks and workflows that are probably the same
+/// one, the most alike first.
+fn alike(
+    (old, removed): (&Repo, &[DefId]),
+    (new, added): (&Repo, &[DefId]),
+    config: &Config,
+) -> Vec<(DefId, DefId, f64)> {
+    let lines = |repo: &Repo, ids: &[DefId]| -> Vec<(DefId, HashMap<String, usize>, usize)> {
+        let callable = ids.iter().filter(|id| repo.defs[**id].kind.callable());
+        callable
+            .map(|id| {
+                let def = &repo.defs[*id];
+                let mut lines: HashMap<String, usize> = HashMap::new();
+                // the first one has the name
+                for line in repo.docs[&def.file].text(def).trim().lines().skip(1) {
+                    if line.contains(char::is_alphanumeric) {
+                        *lines.entry(line.trim().to_string()).or_default() += 1;
+                    }
+                }
+                let total = lines.values().sum();
+                (*id, lines, total)
+            })
+            .collect()
+    };
+    let added = lines(new, added);
+    let mut pairs = Vec::new();
+    for (o, a, a_total) in lines(old, removed) {
+        for (n, b, b_total) in &added {
+            let (x, y) = (&old.defs[o], &new.defs[*n]);
+            if x.kind != y.kind || a_total + b_total == 0 {
+                continue;
+            }
+            let shared: usize = a
+                .iter()
+                .map(|(line, count)| count.min(b.get(line).unwrap_or(&0)))
+                .sum();
+            let score = 2.0 * shared as f64 / (a_total + b_total) as f64;
+            let same_name = x.name == y.name;
+            let enough = if same_name {
+                config.move_similarity
+            } else {
+                config.rename_similarity
+            };
+            if score >= enough {
+                pairs.push((same_name, score, o, *n));
+            }
+        }
+    }
+    // a kept name says more than a few lines
+    pairs.sort_by(|a, b| (b.0, b.1).partial_cmp(&(a.0, a.1)).expect("no NaN"));
+    let (mut from, mut to) = (BTreeSet::new(), BTreeSet::new());
+    pairs.retain(|(_, _, o, n)| {
+        let free = !from.contains(o) && !to.contains(n);
+        if free {
+            from.insert(*o);
+            to.insert(*n);
+        }
+        free
+    });
+    pairs
+        .into_iter()
+        .map(|(_, score, o, n)| (o, n, score))
+        .collect()
 }
 
 /// A definition's content apart from its own name and documentation.
@@ -281,6 +362,7 @@ fn modified(old: &Repo, o: DefId, new: &Repo, n: DefId) -> Option<Change> {
         new: Some(n),
         effect: effects.max().unwrap_or(Effect::Formatting),
         parts,
+        similarity: None,
     })
 }
 
@@ -521,7 +603,7 @@ pub fn seeds(old: &Repo, new: &Repo, changes: &[Change]) -> Seeds {
                     .filter(|p| p.entries.iter().any(|(_, e)| *e == Effect::Results))
                     .collect();
                 let taint = match results.as_slice() {
-                    [p] if p.section == "output" && c.status == Status::Modified => {
+                    [p] if p.section == "output" && c.old.is_some() => {
                         Taint::Some(p.names().into_iter().collect())
                     }
                     _ => Taint::All,

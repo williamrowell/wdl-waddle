@@ -1,5 +1,6 @@
 pub mod blame;
 pub mod broken;
+pub mod config;
 pub mod containers;
 pub mod coverage;
 pub mod diff;

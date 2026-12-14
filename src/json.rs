@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 
 use crate::broken::Broken;
-use crate::coverage::{self, Test};
+use crate::coverage::Test;
 use crate::diff::Change;
 use crate::flow::Flow;
 use crate::model::{NodeKind, Ref};
@@ -87,6 +87,9 @@ pub fn change(old: &Repo, new: &Repo, c: &Change) -> Value {
     if let (Some(o), Some(_)) = (c.old, c.new) {
         v["previousId"] = json!(id_of(old, o));
     }
+    if let Some(similarity) = c.similarity {
+        v["similarity"] = json!((similarity * 100.0).round() / 100.0);
+    }
     v["parts"] = c
         .parts
         .iter()
@@ -121,7 +124,7 @@ pub fn test(repo: &Repo, t: &Test) -> Value {
         "target": id_of(repo, t.target),
         "tags": t.tags,
         "file": t.file,
-        "command": coverage::command(repo, t.target),
+        "command": t.command,
     })
 }
 

@@ -352,6 +352,44 @@ fn sprocket_tests_cover_a_task_and_its_callers() {
         repo.text(&["impact", "a", "--tests"]),
         "sprocket test main.wdl --exact --target w\n"
     );
+    let tests = repo.json(&["impact", "a", "--tests"]);
+    assert_eq!(tests, v["tests"]);
+    assert_eq!([s(&tests[0]["name"])], ["smoke"]);
+    assert_eq!(tests[0]["tags"], serde_json::json!(["slow"]));
+    let out = repo.text(&["impact", "a"]);
+    assert!(
+        out.contains("--exact --target w\n    smoke [slow]\n"),
+        "{out}"
+    );
+
+    // a repo can have its own way to run them
+    repo.write(
+        ".waddle.toml",
+        "test-command = \"make wdl-test WDL={file} TARGET={target}\"\n",
+    );
+    assert_eq!(
+        repo.text(&["impact", "a", "--tests"]),
+        "make wdl-test WDL=main.wdl TARGET=w\n"
+    );
+    for (bad, why) in [
+        ("test-comand = \"x\"", "unknown field"),
+        ("rename-similarity = 70", "between 0 and 1"),
+    ] {
+        repo.write(".waddle.toml", bad);
+        let out = repo.run(&["impact", "a"]);
+        assert_eq!(out.status.code(), Some(2));
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(err.contains(why) && err.contains(".waddle.toml"), "{err}");
+    }
+    std::fs::remove_file(repo.path().join(".waddle.toml")).unwrap();
+
+    let many: String = (0..12).map(|i| format!("  - name: t{i}\n")).collect();
+    repo.write("lib.yaml", &format!("a:\n{many}"));
+    let out = repo.text(&["impact", "a"]);
+    assert!(out.contains("    t7\n    and 4 more; --all"), "{out}");
+    assert!(repo.text(&["impact", "a", "--all"]).contains("    t11\n"));
+    repo.write("lib.yaml", "b:\n  - name: just_b\n");
+
     let missing = repo.json(&["tests", "--missing"]);
     let missing: Vec<String> = missing
         .as_array()
@@ -360,6 +398,75 @@ fn sprocket_tests_cover_a_task_and_its_callers() {
         .map(|d| s(&d["name"]))
         .collect();
     assert_eq!(missing, ["a"]);
+}
+
+#[test]
+fn diff_says_what_changed_in_a_renamed_task() {
+    let germline = "task pbdv_run {
+  input {
+    File bam
+    File ref
+    String sample
+    Boolean phasing = false
+    Int threads = 8
+  }
+  command <<<
+    set -e
+    run_pbdv \\
+      --bam ~{bam} \\
+      --ref ~{ref} \\
+      --threads ~{threads} \\
+      --sample-name ~{sample} \\
+      --out out.vcf
+  >>>
+  output {
+    File vcf = \"out.vcf\"
+    File log = stderr()
+  }
+  runtime {
+    docker: \"pbdv:1\"
+    cpu: threads
+    memory: \"32 GB\"
+  }
+}
+";
+    let other = task("other").replace("\"img\"", "\"x\"");
+    let repo = Repo::new(&[("a.wdl", &format!("version 1.0\n{germline}{other}"))]);
+    repo.commit();
+    let edited = germline
+        .replace("pbdv_run", "pbdv_germline")
+        .replace("      --sample-name ~{sample} \\\n", "")
+        .replace("phasing = false", "phasing = true");
+    let somatic = task("pbdv_somatic");
+    repo.write("a.wdl", &format!("version 1.0\n{edited}{somatic}"));
+    let v = repo.json(&["diff"]);
+    let found = |v: &Value| -> Vec<String> {
+        let changes = v["changes"].as_array().unwrap().iter();
+        changes
+            .map(|c| format!("{} {}", s(&c["status"]), s(&c["name"])))
+            .collect()
+    };
+    let changes = found(&v);
+    assert!(changes.contains(&"renamed pbdv_germline".to_string()));
+    let c = &v["changes"][0];
+    assert_eq!(c["previousId"], "a.wdl::task::pbdv_run");
+    assert_eq!(c["effect"], "results");
+    assert_eq!(c["parts"][0]["section"], "command");
+    assert_eq!(names(&c["parts"][1]["names"]), ["phasing"]);
+    let out = repo.text(&["diff"]);
+    assert!(
+        out.contains("was a.wdl:pbdv_run (93% the same)\n  command\n  input: phasing\n  => can"),
+        "{out}"
+    );
+    // nothing calls it, which is not the same as having no effect
+    let out = repo.text(&["impact", "--diff"]);
+    assert!(out.contains("no workflow here calls it"), "{out}");
+    assert!(!out.contains("outputs affected: none"), "{out}");
+
+    repo.write(".waddle.toml", "rename-similarity = 0.95\n");
+    let changes = found(&repo.json(&["diff"]));
+    assert!(changes.contains(&"added pbdv_germline".to_string()));
+    assert!(changes.contains(&"removed pbdv_run".to_string()));
 }
 
 #[test]
@@ -1143,8 +1250,8 @@ workflow w {
     assert_eq!(
         commits("start..HEAD"),
         [
-            "a: move, edit the log of a, edit a",
-            "b: move, edit b",
+            "a: edit a",
+            "b: edit b",
             "w: move, edit b, edit the log of a, edit a"
         ]
     );

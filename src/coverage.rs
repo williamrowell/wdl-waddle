@@ -6,6 +6,7 @@ use std::path::Path;
 
 use serde::Deserialize;
 
+use crate::config::Config;
 use crate::repo::{DefId, Repo};
 
 #[derive(Clone, Debug)]
@@ -15,6 +16,8 @@ pub struct Test {
     pub tags: Vec<String>,
     /// The YAML file, as a repo path.
     pub file: String,
+    /// What runs all the tests of its target, from the repo root.
+    pub command: String,
 }
 
 #[derive(Deserialize)]
@@ -25,7 +28,7 @@ struct Definition {
 }
 
 /// Every test in the repo, and the test files that could not be used.
-pub fn load(repo: &Repo) -> (Vec<Test>, Vec<(String, String)>) {
+pub fn load(repo: &Repo, config: &Config) -> (Vec<Test>, Vec<(String, String)>) {
     let mut tests = Vec::new();
     let mut problems = Vec::new();
     for file in repo.docs.keys() {
@@ -36,8 +39,10 @@ pub fn load(repo: &Repo) -> (Vec<Test>, Vec<(String, String)>) {
             let targets: BTreeMap<String, Vec<Definition>> = match serde_saphyr::from_str(&text) {
                 Ok(targets) => targets,
                 Err(e) => {
-                    let e = e.to_string();
-                    problems.push((yaml, e.lines().next().unwrap_or_default().to_string()));
+                    problems.push((
+                        yaml,
+                        e.to_string().lines().next().unwrap_or_default().to_string(),
+                    ));
                     continue;
                 }
             };
@@ -50,11 +55,17 @@ pub fn load(repo: &Repo) -> (Vec<Test>, Vec<(String, String)>) {
                     problems.push((yaml.clone(), format!("no task or workflow `{target}`")));
                     continue;
                 };
-                tests.extend(definitions.into_iter().map(|d| Test {
-                    target: id,
-                    name: d.name,
-                    tags: d.tags,
-                    file: yaml.clone(),
+                tests.extend(definitions.into_iter().map(|d| {
+                    Test {
+                        target: id,
+                        name: d.name,
+                        tags: d.tags,
+                        file: yaml.clone(),
+                        command: config
+                            .test_command
+                            .replace("{file}", file)
+                            .replace("{target}", &target),
+                    }
                 }));
             }
         }
@@ -73,10 +84,4 @@ fn candidates(file: &str) -> Vec<String> {
         .flat_map(|p| ["yaml", "yml"].map(|ext| p.with_extension(ext)))
         .map(|p| p.to_string_lossy().replace('\\', "/"))
         .collect()
-}
-
-/// The command that runs the tests of one target, from the repo root.
-pub fn command(repo: &Repo, target: DefId) -> String {
-    let def = &repo.defs[target];
-    format!("sprocket test {} --exact --target {}", def.file, def.name)
 }

@@ -22,6 +22,7 @@ regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde-saphyr = "2"
 serde_json = { version = "1", features = ["preserve_order"] }
+toml = "1.2.3"
 wdl-ast = "0.28"
 
 [dev-dependencies]

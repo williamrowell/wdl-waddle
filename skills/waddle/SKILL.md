@@ -43,7 +43,11 @@ use `workflow.output`.
    the affected outputs are the ones you meant to change.
 3. `waddle impact --diff --tests` prints the relevant `sprocket test` commands,
    and nothing if there are none. Look at them before running them: they run
-   the workflow's tasks, which can be slow and need containers.
+   the workflow's tasks, which can be slow and need containers. Each one runs
+   every test of its target. `waddle impact --diff --tests --json` lists the
+   tests with their tags; add `--filter NAME` or `--include-tag TAG` to a
+   `sprocket test` command to run only some. If the commands don't work in this
+   repository, suggest a `test-command` in `.waddle.toml`.
 4. `sprocket check` for types and syntax, which waddle doesn't check.
 
 ## Reviewing a branch
@@ -86,7 +90,7 @@ use `workflow.output`.
 
 ## JSON
 
-Every command except `impact --tests` and `skill` takes `--json`. Use it to
+Every command except `skill` takes `--json`. Use it to
 count, filter or compare. `graph` is the whole repository and can be very
 large, so filter it rather than printing it.
 

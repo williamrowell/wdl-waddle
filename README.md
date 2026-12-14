@@ -60,7 +60,7 @@ When two files define the same name, use `file.wdl:name`.
 - `A...B`: what `B` changed since it left `A`, as in a pull request. `main...`
   means the current branch.
 
-Every command except `impact --tests` and `skill` takes `--json`. Output is coloured in a
+Every command except `skill` takes `--json`. Output is coloured in a
 terminal; `--color never` or `NO_COLOR=1` turns that off.
 
 `list`, `find`, `grep` and `containers` exit with 1 when nothing matches, as do
@@ -89,6 +89,22 @@ are listed but not followed:
   resources it was given, through `~{task.cpu}`, `nproc` or `cpu_count`, the
   change can affect results.
 - For a struct or enum, waddle names the tasks and workflows that use it.
+
+### Renamed tasks
+
+A removed and an added task or workflow count as one that was renamed if enough
+of their lines are the same, so `diff` can show what else changed:
+
+```
+renamed task call_variants_germline  tasks/variants.wdl:3
+  was tasks/variants.wdl:call_variants (93% the same)
+  command
+  input: phasing
+  => can change results
+```
+
+The line is drawn at 70%, or 50% for one that kept its name and changed file.
+[Settings](#settings) can move it.
 
 ### Finding what changed an output
 
@@ -141,6 +157,10 @@ changed definition or anything that calls it. To run just those after an edit:
 ```sh
 waddle impact --diff --tests | sh
 ```
+
+Each command runs every test of its target. `impact` lists their names and tags,
+as does `--tests --json`; to run fewer, add `--filter NAME` or
+`--include-tag TAG` to the `sprocket test` command.
 
 ## Containers
 
@@ -208,6 +228,32 @@ waddle never fetches anything. What your clone lacks is left out:
 `blame` names the commit that bumped the submodule, not the ones inside it. From
 inside a submodule, waddle sees only that submodule; `waddle -C path/to/parent`
 includes the workflows that call it.
+
+## Settings
+
+Put a `.waddle.toml` at the root of a repository to change these. The values
+shown are the defaults.
+
+```toml
+# what `impact` prints to run the tests of one target, from the root
+test-command = "sprocket test {file} --exact --target {target}"
+
+# how much of two definitions must be the same, from 0 to 1, for one to be the
+# other renamed, or moved to another file under the same name
+rename-similarity = 0.7
+move-similarity = 0.5
+```
+
+Set `test-command` if your tests need more options or run through something like
+`make`:
+
+```toml
+test-command = 'sprocket test {file} --exact --target {target} --fixtures-dir "$PWD/tests/fixtures"'
+```
+
+The fixtures path must be absolute: sprocket 0.35 looks for a relative one
+beside each WDL file. That is also why setting `fixtures_dir` in `sprocket.toml`
+doesn't work for a path you can commit.
 
 ## Agents
 
