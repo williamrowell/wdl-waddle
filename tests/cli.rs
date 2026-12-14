@@ -356,6 +356,12 @@ fn sprocket_tests_cover_a_task_and_its_callers() {
     assert_eq!(tests, v["tests"]);
     assert_eq!([s(&tests[0]["name"])], ["smoke"]);
     assert_eq!(tests[0]["tags"], serde_json::json!(["slow"]));
+    let commands = || {
+        let v = repo.json(&["impact", "a", "--tests"]);
+        [s(&v[0]["command"]), s(&v[0]["targetCommand"])]
+    };
+    let target = "sprocket test main.wdl --exact --target w";
+    assert_eq!(commands(), [&format!("{target} --filter smoke"), target]);
     let out = repo.text(&["impact", "a"]);
     assert!(
         out.contains("--exact --target w\n    smoke [slow]\n"),
@@ -371,6 +377,10 @@ fn sprocket_tests_cover_a_task_and_its_callers() {
         repo.text(&["impact", "a", "--tests"]),
         "make wdl-test WDL=main.wdl TARGET=w\n"
     );
+    let target = "make wdl-test WDL=main.wdl TARGET=w";
+    assert_eq!(commands(), [target, target]);
+    repo.write(".waddle.toml", "single-test-command = \"make {test}\"\n");
+    assert_eq!(commands()[0], "make smoke");
     for (bad, why) in [
         ("test-comand = \"x\"", "unknown field"),
         ("rename-similarity = 70", "between 0 and 1"),
@@ -978,13 +988,13 @@ fn the_help_shows_the_default_settings() {
         ("a.wdl", &format!("version 1.0\n{}", task("a"))),
         ("a.yaml", "a:\n  - name: smoke\n"),
     ]);
-    let before = repo.text(&["impact", "a", "--tests"]);
+    let before = repo.json(&["impact", "a", "--tests"]);
     for args in [&["--help"][..], &["impact", "--help"]] {
         let help = repo.text(args);
         let (_, settings) = help.split_once("their defaults:").expect("settings");
-        assert_eq!(settings.matches(" = ").count(), 3);
+        assert_eq!(settings.matches(" = ").count(), 4);
         repo.write(".waddle.toml", settings);
-        assert_eq!(repo.text(&["impact", "a", "--tests"]), before);
+        assert_eq!(repo.json(&["impact", "a", "--tests"]), before);
     }
 }
 

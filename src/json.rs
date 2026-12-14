@@ -125,6 +125,7 @@ pub fn test(repo: &Repo, t: &Test) -> Value {
         "tags": t.tags,
         "file": t.file,
         "command": t.command,
+        "targetCommand": t.target_command,
     })
 }
 

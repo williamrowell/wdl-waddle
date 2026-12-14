@@ -44,11 +44,10 @@ use `workflow.output`.
 3. `waddle impact --diff --tests` prints the relevant `sprocket test` commands,
    and nothing if there are none. Look at them before running them: they run
    the workflow's tasks, which can be slow and need containers. Each one runs
-   every test of its target. `waddle impact --diff --tests --json` lists the
-   tests with their tags; add `--filter NAME` or `--include-tag TAG` to a
-   `sprocket test` command to run only some. `NAME` must be the test's full
-   name, because the command has `--exact`. If the commands don't work in this
-   repository, see [Settings](#settings).
+   every test of its target. To run only some, pick tests by name or tag from
+   `waddle impact --diff --tests --json` and run the `command` of each. If it is
+   the same as `targetCommand`, it runs the whole target. If the commands don't
+   work in this repository, see [Settings](#settings).
 4. `sprocket check` for types and syntax, which waddle doesn't check.
 
 ## Reviewing a branch
@@ -92,17 +91,20 @@ use `workflow.output`.
 ## Settings
 
 `.waddle.toml` at the root of the repository can change the test commands that
-`impact` prints. `{file}` becomes the path of the WDL file and `{target}` the task
-or workflow. For example, with fixtures somewhere other than `test/fixtures`:
+`impact` prints: one for all tests of a target, one for a single test. `{file}`
+becomes the path of the WDL file, `{target}` the task or workflow, and `{test}`
+the name of the test. For example, with fixtures somewhere other than `test/fixtures`:
 
 ```toml
 test-command = 'sprocket test {file} --exact --target {target} --fixtures-dir "$PWD/tests/fixtures"'
+single-test-command = 'sprocket test {file} --exact --target {target} --filter {test} --fixtures-dir "$PWD/tests/fixtures"'
 ```
 
 or through `make`:
 
 ```toml
 test-command = "make wdl-test WDL={file} TARGET={target}"
+single-test-command = "make wdl-test WDL={file} TARGET={target} TEST={test}"
 ```
 
 Suggest one that fits the repository, and ask before adding the file.

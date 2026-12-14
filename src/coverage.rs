@@ -17,6 +17,8 @@ pub struct Test {
     /// The YAML file, as a repo path.
     pub file: String,
     /// What runs all the tests of its target, from the repo root.
+    pub target_command: String,
+    /// What runs only this one, if the repo has a way to.
     pub command: String,
 }
 
@@ -55,17 +57,13 @@ pub fn load(repo: &Repo, config: &Config) -> (Vec<Test>, Vec<(String, String)>) 
                     problems.push((yaml.clone(), format!("no task or workflow `{target}`")));
                     continue;
                 };
-                tests.extend(definitions.into_iter().map(|d| {
-                    Test {
-                        target: id,
-                        name: d.name,
-                        tags: d.tags,
-                        file: yaml.clone(),
-                        command: config
-                            .test_command
-                            .replace("{file}", file)
-                            .replace("{target}", &target),
-                    }
+                tests.extend(definitions.into_iter().map(|d| Test {
+                    target: id,
+                    file: yaml.clone(),
+                    target_command: config.test_command(file, &target),
+                    command: config.single_test_command(file, &target, &d.name),
+                    name: d.name,
+                    tags: d.tags,
                 }));
             }
         }

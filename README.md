@@ -158,12 +158,18 @@ changed definition or anything that calls it. To run just those after an edit:
 waddle impact --diff --tests | sh
 ```
 
-Each command runs every test of its target. `impact` lists their names and tags,
-as does `--tests --json`; to run fewer, add `--filter NAME` or
-`--include-tag TAG` to the `sprocket test` command. `--exact` applies to both
-`--target` and `--filter`, so give the test's full name. Leave `--exact` out to
-match part of a name, but then `--target` also runs the tests of any other task
-or workflow in the file whose name contains it.
+Each command runs every test of its target, and `impact` lists their names and
+tags. To run fewer, take the `command` of single tests from `--tests --json`:
+
+```sh
+waddle impact --diff --tests --json | jq -r '.[] | select(.tags | index("quick")) | .command'
+```
+
+Or add `--filter NAME` or `--include-tag TAG` to the `sprocket test` command
+yourself. `--exact` applies to both `--target` and `--filter`, so give the
+test's full name. Leave `--exact` out to match part of a name, but then
+`--target` also runs the tests of any other task or workflow in the file whose
+name contains it.
 
 ## Containers
 
@@ -242,17 +248,22 @@ shown are the defaults.
 # {file} is the path of the WDL file, {target} the task or workflow
 test-command = "sprocket test {file} --exact --target {target}"
 
+# what `impact --tests --json` gives to run one test, named {test}. If only
+# test-command is set, that is used here too
+single-test-command = "sprocket test {file} --exact --target {target} --filter {test}"
+
 # how much of two definitions must be the same, from 0 to 1, for one to be the
 # other renamed, or moved to another file under the same name
 rename-similarity = 0.7
 move-similarity = 0.5
 ```
 
-Set `test-command` if your tests need more options or run through something like
+Set both commands if your tests need more options or run through something like
 `make`:
 
 ```toml
 test-command = 'sprocket test {file} --exact --target {target} --fixtures-dir "$PWD/tests/fixtures"'
+single-test-command = 'sprocket test {file} --exact --target {target} --filter {test} --fixtures-dir "$PWD/tests/fixtures"'
 ```
 
 The fixtures path must be absolute: sprocket 0.35 looks for a relative one

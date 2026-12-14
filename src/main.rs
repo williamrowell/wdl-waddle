@@ -1325,7 +1325,9 @@ impl<'a> Impact<'a> {
     /// What runs the tests of each target.
     fn commands(&self) -> BTreeMap<DefId, &str> {
         let tests = self.tests.iter();
-        tests.map(|t| (t.target, t.command.as_str())).collect()
+        tests
+            .map(|t| (t.target, t.target_command.as_str()))
+            .collect()
     }
 
     fn tests_json(&self) -> Value {
