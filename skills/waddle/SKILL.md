@@ -73,6 +73,10 @@ use `workflow.output`.
 - "Not affected" is only as good as what waddle could see. Pass on any
   `not compared`, `incomplete` or `not traced` message, and don't report a
   change as safe when there is one.
+- An uninitialised submodule hides everything inside it, and only comparisons
+  warn about it. Check `git submodule status`: a line starting with `-` isn't
+  initialised. Ask before running `git submodule update --init`, which downloads
+  it.
 - "Resources only" (memory, disk, retries) is not traced downstream, but too
   little memory can still make the task fail.
 - Images from `waddle containers` assume workflow inputs at their defaults. One

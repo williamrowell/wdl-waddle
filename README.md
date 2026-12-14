@@ -181,10 +181,33 @@ Some things are out of sight:
   like a task. The exception is a `raw.githubusercontent.com` URL for a branch
   of the repository you are in, going by its git remotes: that means the local
   file.
-- Submodules at a commit your clone doesn't have. `diff` says which it
-  couldn't compare.
+- [Submodules](#submodules) that your clone doesn't have in full.
 - Files that don't parse. `diff` refuses to compare them; `impact NAME` and
   `why` say that the answer is incomplete.
+
+## Submodules
+
+WDL files in a checked-out submodule are treated like the rest of the
+repository: calls into them are followed, and searches include them.
+
+When comparing versions, waddle reads each submodule at the commit that version
+pins, so a bump shows up as changes to individual tasks. Uncommitted edits in a
+submodule are included when you compare with the files on disk.
+
+waddle never fetches anything. What your clone lacks is left out:
+
+- If a submodule isn't initialised, calls into it appear as steps, but nothing
+  inside them is visible. Only comparisons warn about this, so run
+  `git submodule update --init --recursive` first.
+- If a pinned commit is missing, `diff`, `impact --diff` and `blame` leave out
+  that submodule and say `not compared`. `git -C path/to/submodule fetch`
+  usually gets the commit.
+- A submodule that has since been removed, or replaced by ordinary files, can't
+  be compared with versions from before that.
+
+`blame` names the commit that bumped the submodule, not the ones inside it. From
+inside a submodule, waddle sees only that submodule; `waddle -C path/to/parent`
+includes the workflows that call it.
 
 ## Agents
 
