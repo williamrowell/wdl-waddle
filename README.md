@@ -160,7 +160,10 @@ waddle impact --diff --tests | sh
 
 Each command runs every test of its target. `impact` lists their names and tags,
 as does `--tests --json`; to run fewer, add `--filter NAME` or
-`--include-tag TAG` to the `sprocket test` command.
+`--include-tag TAG` to the `sprocket test` command. `--exact` applies to both
+`--target` and `--filter`, so give the test's full name. Leave `--exact` out to
+match part of a name, but then `--target` also runs the tests of any other task
+or workflow in the file whose name contains it.
 
 ## Containers
 
