@@ -1,0 +1,28 @@
+[package]
+name = "wdl-waddle"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Find, search, diff and trace the impact of changes in WDL workflows"
+
+[lib]
+name = "waddle"
+
+[[bin]]
+name = "waddle"
+path = "src/main.rs"
+
+[dependencies]
+anstream = "1"
+anstyle = "1"
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+ignore = "0.4"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde-saphyr = "2"
+serde_json = { version = "1", features = ["preserve_order"] }
+wdl-ast = "0.28"
+
+[dev-dependencies]
+tempfile = "3"

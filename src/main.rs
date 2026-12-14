@@ -1,0 +1,1222 @@
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use anstream::{ColorChoice, eprintln, print, println};
+use anyhow::{Result, bail};
+use clap::{Parser, Subcommand, ValueEnum};
+use serde_json::{Value, json};
+
+use waddle::broken::Broken;
+use waddle::containers::{self, Image};
+use waddle::coverage::{self, Test};
+use waddle::diff::{self, Change, Effect};
+use waddle::flow::{Flow, Seeds, Taint, Tracer};
+use waddle::model::{Kind, Port};
+use waddle::repo::{DefId, Repo, find_root, merge_base};
+use waddle::style::{self, BAD, GOOD, KIND, MATCH, NAME, PLACE, SECTION, WARN, paint};
+use waddle::why::{self, Layout, Via, What};
+use waddle::{broken, json, search};
+
+/// Find, search, diff and trace the impact of changes in WDL workflows.
+#[derive(Parser)]
+#[command(version)]
+struct Cli {
+    /// Directory to look in [default: the git repository around the current one]
+    #[arg(short = 'C', long, global = true, value_name = "DIR")]
+    root: Option<PathBuf>,
+    /// Output as JSON
+    #[arg(long, global = true)]
+    json: bool,
+    /// When to colour text output
+    #[arg(long, global = true, value_name = "WHEN", default_value = "auto")]
+    color: Color,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Color {
+    Auto,
+    Always,
+    Never,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// List tasks, workflows, structs and enums
+    List {
+        /// Only files whose path contains this
+        path: Option<String>,
+        /// Show inputs and outputs
+        #[arg(short, long)]
+        long: bool,
+    },
+    /// Find definitions, steps, inputs and outputs by name
+    ///
+    /// An exact match wins; otherwise any name containing the text. `*`
+    /// matches anything.
+    Find {
+        #[arg(required = true)]
+        names: Vec<String>,
+        /// Only these kinds
+        #[arg(short, long, value_parser = ["task", "workflow", "struct", "enum", "step", "input", "output", "member"])]
+        kind: Vec<String>,
+        /// Print the source of matching definitions
+        #[arg(short, long)]
+        show: bool,
+    },
+    /// Search text, showing the task and section of each match
+    Grep {
+        /// A regular expression
+        pattern: String,
+        /// Only these sections
+        #[arg(long = "in", value_name = "SECTION", value_parser = clap::builder::PossibleValuesParser::new(search::SECTIONS))]
+        sections: Vec<String>,
+        #[arg(short, long)]
+        ignore_case: bool,
+        /// Match the pattern literally
+        #[arg(short = 'F', long)]
+        fixed_strings: bool,
+    },
+    /// Show what calls a task or workflow, or uses a struct or enum
+    Callers {
+        /// A name, or `file.wdl:name`
+        name: String,
+    },
+    /// Show what changed, by definition and section
+    Diff {
+        /// A revision to compare the files on disk with, `A..B`, or `A...B`
+        /// for what B changed since it left A
+        #[arg(default_value = "HEAD")]
+        revisions: String,
+        /// Leave out changes with a weaker effect than this
+        #[arg(long, value_name = "EFFECT")]
+        min: Option<Min>,
+    },
+    /// Trace a change to downstream steps, final outputs and tests
+    Impact {
+        /// A task or workflow name, or `file.wdl:name`
+        #[arg(required_unless_present = "diff", conflicts_with = "diff")]
+        name: Option<String>,
+        /// Trace what changed: since a revision, from A to B (`A..B`), or on
+        /// branch B since it left A (`A...B`) [default: HEAD]
+        #[arg(long, value_name = "REVISIONS", num_args = 0..=1, default_missing_value = "HEAD")]
+        diff: Option<String>,
+        /// Leave out changes with a weaker effect than this
+        #[arg(long, value_name = "EFFECT", requires = "diff")]
+        min: Option<Min>,
+        /// Leave out the steps
+        #[arg(short, long)]
+        summary: bool,
+        /// List every affected output
+        #[arg(short, long)]
+        all: bool,
+        /// Print only the commands that run the relevant tests
+        #[arg(long)]
+        tests: bool,
+    },
+    /// Show what a workflow output depends on
+    Why {
+        /// `output`, `workflow.output` or `file.wdl:workflow.output`
+        output: String,
+        /// Show only how this task or workflow reaches it
+        #[arg(long, value_name = "NAME")]
+        from: Option<String>,
+        /// List every workflow input it depends on
+        #[arg(short, long)]
+        all: bool,
+    },
+    /// Show which image each task runs in
+    ///
+    /// Inputs are taken at their defaults. Parts that are only known at run
+    /// time are left as `~{...}`.
+    Containers {
+        /// Only images, version comments or tasks that match this regular expression
+        pattern: Option<String>,
+    },
+    /// Show which tasks and workflows have sprocket tests
+    Tests {
+        /// Only those without any
+        #[arg(long)]
+        missing: bool,
+    },
+    /// Print definitions, calls, data flow and tests as JSON
+    Graph,
+    /// Print instructions for AI agents, in the form of an agent skill
+    Skill,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Min {
+    /// Hide formatting and comments
+    Docs,
+    /// Hide documentation too
+    Resources,
+    /// Hide resource settings too
+    Results,
+}
+
+impl Min {
+    fn effect(self) -> Effect {
+        match self {
+            Min::Docs => Effect::Docs,
+            Min::Resources => Effect::Resources,
+            // a changed struct or enum might change results
+            Min::Results => Effect::Type,
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    // die quietly when piped into `head`
+    std::panic::set_hook(Box::new(|info| {
+        let message = info.to_string();
+        if message.contains("Broken pipe") {
+            std::process::exit(0);
+        }
+        eprintln!("{message}");
+    }));
+    let cli = Cli::parse();
+    match cli.color {
+        Color::Auto => ColorChoice::Auto,
+        Color::Always => ColorChoice::Always,
+        Color::Never => ColorChoice::Never,
+    }
+    .write_global();
+    match run(cli) {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(e) => {
+            eprintln!("{} {e:#}", paint(MATCH, "error:"));
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// Returns whether anything was found.
+fn run(cli: Cli) -> Result<bool> {
+    if matches!(cli.command, Command::Skill) {
+        print!("{}", include_str!("../skills/waddle/SKILL.md"));
+        return Ok(true);
+    }
+    let root = match &cli.root {
+        Some(dir) if !dir.is_dir() => bail!("no such directory: {}", dir.display()),
+        Some(dir) => dir.canonicalize()?,
+        None => find_root(&std::env::current_dir()?)?,
+    };
+    let disk = || -> Result<Repo> {
+        let repo = Repo::from_disk(&root)?;
+        warn_skipped(&repo.skipped);
+        Ok(repo)
+    };
+    let emit = |v: Value| println!("{}", serde_json::to_string_pretty(&v).expect("plain JSON"));
+    match cli.command {
+        Command::List { path, long } => {
+            let repo = disk()?;
+            let ids: Vec<DefId> = (0..repo.defs.len())
+                .filter(|i| path.as_ref().is_none_or(|p| repo.defs[*i].file.contains(p)))
+                .collect();
+            if cli.json {
+                emit(ids.iter().map(|i| json::with_ports(&repo, *i)).collect());
+            } else {
+                list(&repo, &ids, long);
+            }
+            if ids.is_empty() {
+                eprintln!("no WDL definitions found");
+            }
+            Ok(!ids.is_empty())
+        }
+        Command::Find { names, kind, show } => {
+            let repo = disk()?;
+            let mut any = false;
+            let mut out = Vec::new();
+            for name in &names {
+                let found = search::find(&repo, name, &kind);
+                if found.is_empty() {
+                    eprintln!("nothing named `{name}`");
+                }
+                any |= !found.is_empty();
+                for f in found {
+                    let parent = &repo.defs[f.def];
+                    let own = parent.name == f.name && parent.line == f.line;
+                    if cli.json {
+                        out.push(json!({
+                            "kind": f.kind, "name": f.name, "file": f.file, "line": f.line,
+                            "in": (!own).then(|| json::id_of(&repo, f.def)), "detail": f.detail,
+                        }));
+                        continue;
+                    }
+                    let mut text = titled(f.kind, &f.name);
+                    if f.kind == "step" && f.detail != f.name {
+                        text += &format!(" = {}", f.detail);
+                    } else if f.kind != "step" && !f.detail.is_empty() {
+                        text += &format!(": {}", f.detail);
+                    }
+                    if !own {
+                        text += &format!("  in {}", titled(parent.kind.as_str(), &parent.name));
+                    }
+                    println!("{text}  {}", place(&f.file, f.line));
+                    if show && own {
+                        println!("{}\n", repo.docs[&f.file].text(parent).trim());
+                    }
+                }
+            }
+            if cli.json {
+                emit(Value::Array(out));
+            }
+            Ok(any)
+        }
+        Command::Grep {
+            pattern,
+            sections,
+            ignore_case,
+            fixed_strings,
+        } => {
+            let pattern = if fixed_strings {
+                regex::escape(&pattern)
+            } else {
+                pattern
+            };
+            let pattern = regex::RegexBuilder::new(&pattern)
+                .case_insensitive(ignore_case)
+                .build()?;
+            let repo = disk()?;
+            let hits = search::grep(&repo, &pattern, &sections);
+            if cli.json {
+                emit(
+                    hits.iter()
+                        .map(|h| {
+                            json!({
+                                "file": h.file, "line": h.line, "text": h.text,
+                                "in": h.def.map(|d| json::id_of(&repo, d)), "section": h.section,
+                            })
+                        })
+                        .collect(),
+                );
+            } else {
+                print_hits(&repo, &hits, &pattern);
+            }
+            Ok(!hits.is_empty())
+        }
+        Command::Callers { name } => {
+            let repo = disk()?;
+            let id = one(&repo, &name)?;
+            if cli.json {
+                let mut v = json::def(&repo, id);
+                if repo.defs[id].kind.callable() {
+                    v["callers"] = json!(json::callers(&repo, id));
+                } else {
+                    let users = users(&repo, id);
+                    v["usedBy"] = users.iter().map(|u| json::def(&repo, *u)).collect();
+                }
+                emit(v);
+            } else {
+                println!("{}", label(&repo, id));
+                print_callers(&repo, id);
+            }
+            Ok(true)
+        }
+        Command::Diff { revisions, min } => {
+            let diff = Diff::new(&root, &revisions, min)?;
+            if cli.json {
+                emit(
+                    json!({"changes": diff.changes_json(false), "broken": diff.broken_json(), "notCompared": diff.not_compared()}),
+                );
+                return Ok(true);
+            }
+            diff.print_not_compared();
+            if diff.changes.is_empty() && diff.broken.is_empty() {
+                println!("no changes to show");
+            } else {
+                for c in &diff.changes {
+                    println!("{}", describe(&diff.old, &diff.new, c));
+                }
+                print_broken(&diff.new, &diff.broken);
+            }
+            Ok(true)
+        }
+        Command::Impact {
+            name,
+            diff,
+            min,
+            summary,
+            all,
+            tests,
+        } => {
+            let disk_repo;
+            let made;
+            let report = if let Some(name) = &name {
+                disk_repo = disk()?;
+                let id = one(&disk_repo, name)?;
+                if !disk_repo.defs[id].kind.callable() {
+                    bail!(
+                        "`{name}` is a {}; `waddle callers {name}` shows what uses it",
+                        disk_repo.defs[id].kind.as_str()
+                    );
+                }
+                let seeds = Seeds {
+                    defs: [(id, Taint::All)].into(),
+                    ..Seeds::default()
+                };
+                Impact::new(&disk_repo, seeds, None)
+            } else {
+                made = Diff::new(&root, diff.as_deref().unwrap_or("HEAD"), min)?;
+                let seeds = diff::seeds(&made.old, &made.new, &made.changes);
+                Impact::new(&made.new, seeds, Some(&made))
+            };
+            if tests {
+                for command in report.commands() {
+                    println!("{command}");
+                }
+            } else if cli.json {
+                emit(report.json());
+            } else {
+                report.print(all, summary);
+            }
+            Ok(true)
+        }
+        Command::Why { output, from, all } => {
+            let repo = disk()?;
+            let found = why::outputs(&repo, &output);
+            if found.is_empty() {
+                bail!("no workflow has an output `{output}`; try `waddle find {output}`");
+            }
+            let source = from.as_ref().map(|name| one(&repo, name)).transpose()?;
+            let mut any = false;
+            let mut out = Vec::new();
+            for (i, (workflow, output)) in found.iter().enumerate() {
+                let layout = Layout::new(&repo, *workflow);
+                let path = source.map(|s| layout.path(s, output));
+                any |= !matches!(path, Some(None));
+                if cli.json {
+                    out.push(why_json(&repo, &layout, *workflow, output, path));
+                    continue;
+                }
+                if i > 0 {
+                    println!();
+                }
+                let d = &repo.defs[*workflow];
+                let line = d.outputs.iter().find(|p| p.name == *output);
+                println!(
+                    "{}  in {}  {}",
+                    titled("output", output),
+                    titled("workflow", &d.name),
+                    place(&d.file, line.map_or(d.line, |p| p.line))
+                );
+                match path {
+                    Some(Some(path)) => print_path(&layout, &path),
+                    Some(None) => {
+                        println!("  doesn't depend on {}", from.as_deref().unwrap_or(""));
+                    }
+                    None => print_why(&repo, &layout, *workflow, output, all),
+                }
+            }
+            if cli.json {
+                emit(json!({"outputs": out, "skipped": json::skipped(&repo)}));
+            } else {
+                print_incomplete(&repo);
+            }
+            Ok(any)
+        }
+        Command::Containers { pattern } => {
+            let repo = disk()?;
+            let pattern = pattern
+                .map(|p| regex::RegexBuilder::new(&p).case_insensitive(true).build())
+                .transpose()?;
+            let hit = |text: &str| pattern.as_ref().is_none_or(|p| p.is_match(text));
+            let (mut images, mut without) = containers::all(&repo);
+            images.retain_mut(|image| {
+                if !hit(&image.name) {
+                    image.tasks.retain(|u| {
+                        hit(&repo.defs[u.task].name) || u.note.as_deref().is_some_and(hit)
+                    });
+                }
+                !image.tasks.is_empty()
+            });
+            without.retain(|t| hit(&repo.defs[*t].name));
+            if cli.json {
+                emit(containers_json(&repo, &images, &without));
+            } else {
+                print_containers(&repo, &images, &without);
+                print_incomplete(&repo);
+            }
+            Ok(!images.is_empty() || !without.is_empty())
+        }
+        Command::Tests { missing } => {
+            let repo = disk()?;
+            let found = load_tests(&repo);
+            let ids: Vec<DefId> = (0..repo.defs.len())
+                .filter(|i| repo.defs[*i].kind.callable())
+                .filter(|i| !missing || found.iter().all(|t| t.target != *i))
+                .collect();
+            let of = |id: DefId| found.iter().filter(move |t| t.target == id);
+            if cli.json {
+                emit(
+                    ids.iter()
+                        .map(|i| {
+                            let mut v = json::def(&repo, *i);
+                            v["tests"] = of(*i).map(|t| json::test(&repo, t)).collect();
+                            v
+                        })
+                        .collect(),
+                );
+                return Ok(true);
+            }
+            if found.is_empty() && !missing {
+                println!(
+                    "no sprocket tests; for tool.wdl, sprocket looks in tool.yaml and test/tool.yaml"
+                );
+                return Ok(true);
+            }
+            for id in &ids {
+                println!("{}", label(&repo, *id));
+                for t in of(*id) {
+                    println!("  {}", test_line(t));
+                }
+            }
+            if !missing {
+                let tested = ids.iter().filter(|i| of(**i).next().is_some()).count();
+                println!("\n{} of {} have tests", paint(NAME, tested), ids.len());
+            }
+            Ok(true)
+        }
+        Command::Graph => {
+            let repo = disk()?;
+            let tests = load_tests(&repo);
+            emit(json::graph(&repo, &tests));
+            Ok(true)
+        }
+        Command::Skill => unreachable!("handled above, as it needs no repo"),
+    }
+}
+
+fn warn_skipped(skipped: &[(String, String)]) {
+    for (file, why) in skipped {
+        eprintln!("{} skipped {file}: {why}", paint(WARN, "warning:"));
+    }
+}
+
+fn load_tests(repo: &Repo) -> Vec<Test> {
+    let (tests, problems) = coverage::load(repo);
+    for (file, why) in problems {
+        eprintln!("{} {file}: {why}", paint(WARN, "warning:"));
+    }
+    tests
+}
+
+/// Two versions of the repo and what differs between them.
+struct Diff {
+    old: Repo,
+    new: Repo,
+    changes: Vec<Change>,
+    broken: Vec<Broken>,
+}
+
+impl Diff {
+    fn new(root: &std::path::Path, revisions: &str, min: Option<Min>) -> Result<Self> {
+        let (old, new) = versions(root, revisions)?;
+        let mut changes = diff::compare(&old, &new);
+        if let Some(min) = min {
+            diff::keep(&mut changes, min.effect());
+        }
+        let broken = broken::since(&old, &new);
+        Ok(Diff {
+            old,
+            new,
+            changes,
+            broken,
+        })
+    }
+
+    /// The outputs each entry point would lose or gain by this change alone.
+    fn reach(&self, change: &Change) -> Vec<(DefId, Vec<String>)> {
+        let seeds = diff::seeds(&self.old, &self.new, std::slice::from_ref(change));
+        let mut tracer = Tracer::new(&self.new, &seeds);
+        let entries = self.new.entry_points().into_iter();
+        entries
+            .map(|w| (w, tracer.run(w, BTreeSet::new()).outputs.clone()))
+            .filter(|(_, outputs)| !outputs.is_empty())
+            .collect()
+    }
+
+    fn changes_json(&self, reach: bool) -> Vec<Value> {
+        let one = |c: &Change| {
+            let mut v = json::change(&self.old, &self.new, c);
+            if reach {
+                let reached = self.reach(c).into_iter().map(|(w, outputs)| {
+                    json!({"workflow": json::id_of(&self.new, w), "affectedOutputs": outputs})
+                });
+                v["reaches"] = reached.collect();
+            }
+            v
+        };
+        self.changes.iter().map(one).collect()
+    }
+
+    /// Submodules in use that changed, or may have, out of sight.
+    fn not_compared(&self) -> BTreeSet<&String> {
+        let (old, new) = (&self.old, &self.new);
+        let absent = old.absent.iter().chain(&new.absent);
+        absent
+            .filter(|a| !(old.absent.contains(a) && new.absent.contains(a)))
+            .map(|(dir, _)| dir)
+            .filter(|dir| old.imports_from(dir) || new.imports_from(dir))
+            .collect()
+    }
+
+    fn print_not_compared(&self) {
+        for dir in self.not_compared() {
+            println!(
+                "{} {dir}, a submodule at a commit this clone doesn't have",
+                paint(WARN, "not compared:")
+            );
+        }
+    }
+
+    fn broken_json(&self) -> Vec<Value> {
+        let broken = self.broken.iter();
+        broken.map(|b| json::broken(&self.new, b)).collect()
+    }
+}
+
+/// `A..B`, `A...B`, or `A` against the files on disk.
+fn versions(root: &std::path::Path, revisions: &str) -> Result<(Repo, Repo)> {
+    let or_head = |r: &str| if r.is_empty() { "HEAD" } else { r }.to_string();
+    let (old, new) = match revisions.split_once("..") {
+        Some((a, b)) => {
+            let (a, b) = match b.strip_prefix('.') {
+                Some(b) => (merge_base(root, &or_head(a), &or_head(b))?, b),
+                None => (or_head(a), b),
+            };
+            (
+                Repo::from_git(root, &a)?,
+                Repo::from_git(root, &or_head(b))?,
+            )
+        }
+        None => (Repo::from_git(root, revisions)?, Repo::from_disk(root)?),
+    };
+    // a file that cannot be read on one side would look added or removed
+    if let Some((file, why)) = old.skipped.iter().chain(&new.skipped).next() {
+        bail!("cannot compare: {file}: {why}");
+    }
+    Ok((old, new))
+}
+
+fn one(repo: &Repo, name: &str) -> Result<DefId> {
+    let found = repo.named(name);
+    match found.as_slice() {
+        [id] => Ok(*id),
+        [] if !repo.skipped.is_empty() => {
+            let files: Vec<&str> = repo.skipped.iter().map(|(f, _)| f.as_str()).collect();
+            bail!(
+                "nothing defined as `{name}`, unless it is in a file that can't be read: {}",
+                files.join(", ")
+            )
+        }
+        [] => bail!("nothing defined as `{name}`; try `waddle find {name}`"),
+        many => {
+            let options: Vec<String> = many
+                .iter()
+                .map(|id| format!("\n  {}:{}", repo.defs[*id].file, repo.defs[*id].name))
+                .collect();
+            bail!(
+                "`{name}` is defined more than once; use one of:{}",
+                options.concat()
+            )
+        }
+    }
+}
+
+fn plural(n: usize, word: &str) -> String {
+    format!("{n} {word}{}", if n == 1 { "" } else { "s" })
+}
+
+fn label(repo: &Repo, id: DefId) -> String {
+    let d = &repo.defs[id];
+    format!(
+        "{}  {}",
+        titled(d.kind.as_str(), &d.name),
+        place(&d.file, d.line)
+    )
+}
+
+fn titled(kind: &str, name: &str) -> String {
+    format!("{} {}", paint(KIND, kind), paint(NAME, name))
+}
+
+fn place(file: &str, line: usize) -> String {
+    paint(PLACE, format_args!("{file}:{line}"))
+}
+
+fn list(repo: &Repo, ids: &[DefId], long: bool) {
+    let mut file = "";
+    for id in ids {
+        let d = &repo.defs[*id];
+        if d.file != file {
+            if !file.is_empty() {
+                println!();
+            }
+            file = &d.file;
+            println!("{}", paint(NAME.underline(), file));
+        }
+        println!(
+            "  {}  {}",
+            titled(d.kind.as_str(), &d.name),
+            paint(PLACE, format_args!("{}-{}", d.line, d.end_line))
+        );
+        if long {
+            let port = |p: &Port| {
+                let note = if p.required {
+                    paint(WARN, "  (required)")
+                } else {
+                    String::new()
+                };
+                format!("{}: {}{note}", p.name, p.ty)
+            };
+            let inputs = if d.kind == Kind::Struct {
+                "member"
+            } else {
+                "input"
+            };
+            for p in &d.inputs {
+                println!("    {} {}", paint(SECTION, inputs), port(p));
+            }
+            for p in &d.outputs {
+                println!("    {} {}", paint(SECTION, "output"), port(p));
+            }
+        }
+    }
+}
+
+fn print_hits(repo: &Repo, hits: &[search::Hit], pattern: &regex::Regex) {
+    let mut place = None;
+    for h in hits {
+        let here = (h.file.as_str(), h.def, h.section);
+        if place != Some(here) {
+            if place.is_some() {
+                println!();
+            }
+            place = Some(here);
+            let def = h.def.map_or(String::new(), |d| {
+                format!(
+                    "{}, ",
+                    titled(repo.defs[d].kind.as_str(), &repo.defs[d].name)
+                )
+            });
+            println!(
+                "{}  ({def}{})",
+                paint(NAME.underline(), &h.file),
+                paint(SECTION, h.section)
+            );
+        }
+        let text = pattern.replace_all(&h.text, |m: &regex::Captures| match &m[0] {
+            "" => String::new(),
+            found => paint(MATCH, found),
+        });
+        println!("{}: {text}", paint(GOOD, format_args!("{:>6}", h.line)));
+    }
+}
+
+fn users(repo: &Repo, id: DefId) -> Vec<DefId> {
+    repo.type_uses
+        .iter()
+        .filter(|(_, t)| *t == id)
+        .map(|(u, _)| *u)
+        .collect()
+}
+
+fn print_callers(repo: &Repo, id: DefId) {
+    if !repo.defs[id].kind.callable() {
+        let users = users(repo, id);
+        println!("  used by {}", plural(users.len(), "definition"));
+        for u in users {
+            println!("    {}", label(repo, u));
+        }
+        return;
+    }
+    let calls: Vec<_> = repo.calls.iter().filter(|c| c.to == Some(id)).collect();
+    if calls.is_empty() {
+        println!("  not called in this repo");
+    }
+    for c in calls {
+        let d = &repo.defs[c.from];
+        let node = &d.nodes[c.node];
+        let alias = if node.name == repo.defs[id].name {
+            String::new()
+        } else {
+            format!(" as {}", paint(NAME, &node.name))
+        };
+        println!(
+            "  called by {}{alias}  {}",
+            titled("workflow", &d.name),
+            place(&d.file, node.line)
+        );
+    }
+}
+
+fn describe(old: &Repo, new: &Repo, c: &Change) -> String {
+    let what = match (c.new, c.old) {
+        (Some(n), _) => label(new, n),
+        (None, o) => label(old, o.expect("a side")),
+    };
+    let status = paint(style::status(c.status), c.status.as_str());
+    let mut out = format!("{status} {what}");
+    if matches!(c.status, diff::Status::Renamed | diff::Status::Moved) {
+        let o = c.old.expect("a rename has an old side");
+        out += &format!("\n  was {}:{}", old.defs[o].file, old.defs[o].name);
+        return out;
+    }
+    for p in &c.parts {
+        out += &format!("\n  {}", paint(SECTION, &p.section));
+        let names = p.names();
+        if !names.is_empty() {
+            out += &format!(": {}", some(&names, 8));
+        }
+    }
+    if !c.parts.is_empty() || c.status == diff::Status::Modified {
+        out += &format!(
+            "\n  => {}",
+            paint(style::effect(c.effect), c.effect.describe())
+        );
+    }
+    out
+}
+
+/// The first `n` names, and how many more there are.
+fn some(names: &[String], n: usize) -> String {
+    if names.len() <= n {
+        return names.join(", ");
+    }
+    format!("{} and {} more", names[..n].join(", "), names.len() - n)
+}
+
+fn test_line(t: &Test) -> String {
+    let tags = if t.tags.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", t.tags.join(", "))
+    };
+    format!(
+        "{}{tags}  {}",
+        titled("test", &t.name),
+        paint(PLACE, &t.file)
+    )
+}
+
+fn print_broken(repo: &Repo, broken: &[Broken]) {
+    if broken.is_empty() {
+        return;
+    }
+    println!("\n{}", paint(MATCH, "this breaks"));
+    for b in broken {
+        let d = &repo.defs[b.workflow];
+        println!(
+            "  {} {}  {}",
+            paint(NAME, &b.name),
+            b.problem,
+            place(&d.file, b.line)
+        );
+    }
+}
+
+/// Files that could not be read can hide calls.
+fn print_incomplete(repo: &Repo) {
+    if !repo.skipped.is_empty() {
+        println!(
+            "\n{} can't see into {}",
+            paint(WARN, "incomplete:"),
+            plural(repo.skipped.len(), "unreadable file")
+        );
+    }
+}
+
+fn print_containers(repo: &Repo, images: &[Image], without: &[DefId]) {
+    for (i, image) in images.iter().enumerate() {
+        if i > 0 {
+            println!();
+        }
+        println!("{}", image_name(&image.name));
+        for u in &image.tasks {
+            let d = &repo.defs[u.task];
+            let mut text = format!(
+                "  {}  {}",
+                titled(d.kind.as_str(), &d.name),
+                place(&d.file, u.line)
+            );
+            if let Some(note) = &u.note {
+                text += &format!("  {}", paint(GOOD, format_args!("# {note}")));
+            }
+            if u.options > 1 {
+                text += &paint(WARN, format_args!("  (one of {})", u.options));
+            }
+            if u.by_default && u.options == 1 {
+                text += &paint(PLACE, "  (by default)");
+            }
+            if !u.called {
+                text += &paint(PLACE, "  (not called)");
+            }
+            println!("{text}");
+        }
+    }
+    if !without.is_empty() {
+        println!("\n{}", paint(WARN, "no container set"));
+        for t in without {
+            println!("  {}", label(repo, *t));
+        }
+    }
+}
+
+/// An image with the parts that are not known marked.
+fn image_name(name: &str) -> String {
+    let mut out = String::new();
+    let mut rest = name;
+    while let Some((known, after)) = rest.split_once("~{") {
+        let (unknown, after) = after.split_once('}').unwrap_or((after, ""));
+        if !known.is_empty() {
+            out += &paint(NAME, known);
+        }
+        out += &paint(WARN, format_args!("~{{{unknown}}}"));
+        rest = after;
+    }
+    if !rest.is_empty() {
+        out += &paint(NAME, rest);
+    }
+    out
+}
+
+fn containers_json(repo: &Repo, images: &[Image], without: &[DefId]) -> Value {
+    let images: Vec<Value> = images
+        .iter()
+        .map(|image| {
+            let tasks = image.tasks.iter().map(|u| {
+                let mut v = json::def(repo, u.task);
+                v["containerLine"] = json!(u.line);
+                v["note"] = json!(u.note);
+                v["options"] = json!(u.options);
+                v["byDefault"] = json!(u.by_default);
+                v["called"] = json!(u.called);
+                v
+            });
+            let tasks: Vec<Value> = tasks.collect();
+            json!({"image": image.name, "complete": image.complete, "tasks": tasks})
+        })
+        .collect();
+    let without: Vec<Value> = without.iter().map(|t| json::def(repo, *t)).collect();
+    json!({"images": images, "withoutContainer": without, "skipped": json::skipped(repo)})
+}
+
+fn print_why(repo: &Repo, layout: &Layout, workflow: DefId, output: &str, all: bool) {
+    let feeding = layout.feeding(output);
+    let mut inputs = Vec::new();
+    let mut steps: Vec<&[String]> = Vec::new();
+    for p in &feeding {
+        let point = &layout.points[*p];
+        match point.what {
+            What::Step => steps.push(&point.path),
+            What::Input(i) => inputs.push(repo.defs[workflow].nodes[i].name.clone()),
+            What::Value => {}
+        }
+    }
+    let mut shown: &[String] = &[];
+    for path in steps {
+        let same = path.iter().zip(shown).take_while(|(a, b)| a == b).count();
+        for (depth, name) in path.iter().enumerate().skip(same) {
+            println!("{}{name}", "  ".repeat(depth + 1));
+        }
+        shown = path;
+    }
+    println!(
+        "  {}: {} of {}",
+        paint(SECTION, "workflow inputs"),
+        inputs.len(),
+        repo.defs[workflow].inputs.len()
+    );
+    if !inputs.is_empty() {
+        println!("    {}", some(&inputs, if all { usize::MAX } else { 8 }));
+    }
+}
+
+/// The steps on a path, and how each one is reached.
+fn path_steps(layout: &Layout, path: &[(usize, Via)]) -> Vec<(usize, Option<Via>)> {
+    let mut steps = Vec::new();
+    let mut gated = false;
+    for (p, via) in path {
+        gated |= *via == Via::Control;
+        if layout.points[*p].what == What::Step {
+            let via = if gated { &Via::Control } else { via };
+            steps.push((*p, (!steps.is_empty()).then(|| via.clone())));
+            gated = false;
+        }
+    }
+    steps
+}
+
+fn print_path(layout: &Layout, path: &[(usize, Via)]) {
+    for (p, via) in path_steps(layout, path) {
+        let via = match via {
+            Some(Via::Input(name)) => paint(PLACE, format_args!("  (via {name})")),
+            Some(Via::Control) => paint(WARN, "  (may run differently)"),
+            _ => String::new(),
+        };
+        println!("  {}{via}", layout.points[p].path.join(" > "));
+    }
+}
+
+fn why_json(
+    repo: &Repo,
+    layout: &Layout,
+    workflow: DefId,
+    output: &str,
+    path: Option<Option<Vec<(usize, Via)>>>,
+) -> Value {
+    let step = |p: usize| {
+        let point = &layout.points[p];
+        let runs = point.runs.last().copied().flatten();
+        json!({
+            "path": point.path, "line": point.line, "runs": runs.map(|r| json::id_of(repo, r)),
+        })
+    };
+    let mut v = json!({"workflow": json::id_of(repo, workflow), "output": output});
+    if let Some(path) = path {
+        v["path"] = path.map_or(Value::Null, |path| {
+            let steps = path_steps(layout, &path).into_iter().map(|(p, via)| {
+                let mut v = step(p);
+                v["viaInput"] = match &via {
+                    Some(Via::Input(name)) => json!(name),
+                    _ => Value::Null,
+                };
+                v["conditional"] = json!(via == Some(Via::Control));
+                v
+            });
+            steps.collect()
+        });
+        return v;
+    }
+    let feeding = layout.feeding(output);
+    let of = |p: &usize| layout.points[*p].what;
+    v["steps"] = feeding
+        .iter()
+        .filter(|p| of(p) == What::Step)
+        .map(|p| step(*p))
+        .collect();
+    v["inputs"] = feeding
+        .iter()
+        .filter_map(|p| match of(p) {
+            What::Input(i) => Some(json!(repo.defs[workflow].nodes[i].name)),
+            _ => None,
+        })
+        .collect();
+    v
+}
+
+struct Impact<'a> {
+    repo: &'a Repo,
+    /// The definitions the change is in.
+    sources: BTreeSet<DefId>,
+    diff: Option<&'a Diff>,
+    /// Affected entry points.
+    entries: Vec<(DefId, std::rc::Rc<Flow>)>,
+    tests: Vec<Test>,
+    /// Whether the repo has sprocket tests at all.
+    tested: bool,
+}
+
+impl<'a> Impact<'a> {
+    fn new(repo: &'a Repo, seeds: Seeds, diff: Option<&'a Diff>) -> Self {
+        let sources: BTreeSet<DefId> = seeds
+            .defs
+            .keys()
+            .chain(seeds.nodes.keys())
+            .copied()
+            .collect();
+        let mut tracer = Tracer::new(repo, &seeds);
+        let entries = repo
+            .entry_points()
+            .into_iter()
+            .map(|w| (w, tracer.run(w, BTreeSet::new())))
+            .filter(|(_, f)| !f.steps.is_empty() || !f.outputs.is_empty())
+            .collect();
+        // not traced, but a test can show whether they still work: a task with
+        // too little memory fails, and so can the users of a struct
+        let untraced = diff
+            .iter()
+            .flat_map(|d| &d.changes)
+            .flat_map(|c| match (c.effect, c.new) {
+                (Effect::Resources, Some(n)) => vec![n],
+                (Effect::Type, Some(n)) => repo.type_users(n),
+                _ => Vec::new(),
+            });
+        let exposed = repo.with_callers(sources.iter().copied().chain(untraced));
+        let mut tests = load_tests(repo);
+        let tested = !tests.is_empty();
+        tests.retain(|t| exposed.contains(&t.target));
+        Impact {
+            repo,
+            sources,
+            diff,
+            entries,
+            tests,
+            tested,
+        }
+    }
+
+    fn commands(&self) -> Vec<String> {
+        let targets: BTreeSet<DefId> = self.tests.iter().map(|t| t.target).collect();
+        targets
+            .into_iter()
+            .map(|t| coverage::command(self.repo, t))
+            .collect()
+    }
+
+    fn json(&self) -> Value {
+        json!({
+            "changes": self.diff.map(|d| d.changes_json(true)),
+            "broken": self.diff.map(|d| d.broken_json()),
+            "notCompared": self.diff.map(|d| d.not_compared()),
+            "sources": self.sources.iter().map(|s| {
+                let mut v = json::def(self.repo, *s);
+                v["callers"] = json!(json::callers(self.repo, *s));
+                v
+            }).collect::<Vec<_>>(),
+            "entryPoints": self.entries.iter()
+                .map(|(w, f)| json::flow(self.repo, *w, f)).collect::<Vec<_>>(),
+            "tests": self.tests.iter().map(|t| json::test(self.repo, t)).collect::<Vec<_>>(),
+            "skipped": json::skipped(self.repo),
+        })
+    }
+
+    fn print(&self, all: bool, summary: bool) {
+        if let Some(diff) = self.diff {
+            diff.print_not_compared();
+            if diff.changes.is_empty() && diff.broken.is_empty() {
+                println!("no changes to show");
+                return;
+            }
+            for c in &diff.changes {
+                println!("{}", describe(&diff.old, self.repo, c));
+                self.print_reach(diff, c);
+            }
+            print_broken(self.repo, &diff.broken);
+            if self.sources.is_empty() {
+                let untraced = diff.changes.iter().any(|c| c.effect == Effect::Type);
+                let removed = diff.changes.iter().any(|c| c.new.is_none());
+                if !untraced && !removed && diff.broken.is_empty() {
+                    println!("\nnothing here should change the results of a step");
+                }
+                self.print_tests();
+                return;
+            }
+        } else {
+            for id in &self.sources {
+                println!("{}", label(self.repo, *id));
+                print_callers(self.repo, *id);
+            }
+        }
+        for (w, flow) in &self.entries {
+            println!("\n{} {}", paint(NAME, "affected in"), label(self.repo, *w));
+            if !summary {
+                self.print_steps(*w, flow, 1);
+            }
+            let total = self.repo.defs[*w].outputs.len();
+            let shown = if all { usize::MAX } else { 8 };
+            println!(
+                "  {}: {} of {total}",
+                paint(SECTION, "outputs affected"),
+                flow.outputs.len()
+            );
+            if !flow.outputs.is_empty() {
+                println!("    {}", some(&flow.outputs, shown));
+            }
+        }
+        if self.entries.is_empty() {
+            println!("\nno workflow in this repo is affected");
+        }
+        self.print_tests();
+        print_incomplete(self.repo);
+    }
+
+    /// How far one of several changes goes by itself.
+    fn print_reach(&self, diff: &Diff, c: &Change) {
+        if let (Effect::Type, Some(n)) = (c.effect, c.new) {
+            let names = self.repo.type_users(n).into_iter();
+            let names: Vec<String> = names.map(|u| self.repo.defs[u].name.clone()).collect();
+            if names.is_empty() {
+                println!("  not used by any task or workflow");
+            } else {
+                println!(
+                    "  {}: {}",
+                    paint(WARN, "not traced; used by"),
+                    some(&names, 8)
+                );
+            }
+        } else if c.effect == Effect::Results && c.new.is_some() && diff.changes.len() > 1 {
+            let reached: Vec<String> = diff
+                .reach(c)
+                .into_iter()
+                .map(|(w, outputs)| {
+                    let w = &self.repo.defs[w];
+                    format!("{} of {} in {}", outputs.len(), w.outputs.len(), w.name)
+                })
+                .collect();
+            let reached = if reached.is_empty() {
+                "none".to_string()
+            } else {
+                reached.join(", ")
+            };
+            println!("  {}: {reached}", paint(SECTION, "outputs affected"));
+        }
+    }
+
+    fn print_tests(&self) {
+        if !self.tested {
+            return;
+        }
+        println!();
+        if self.tests.is_empty() {
+            println!("{}", paint(WARN, "no sprocket tests cover this"));
+        } else {
+            println!(
+                "{}: {}",
+                paint(NAME, "tests that cover this"),
+                self.tests.len()
+            );
+            for command in self.commands() {
+                println!("  {command}");
+            }
+        }
+    }
+
+    fn print_steps(&self, workflow: DefId, flow: &Flow, depth: usize) {
+        let nodes = &self.repo.defs[workflow].nodes;
+        for s in &flow.steps {
+            let mut why = Vec::new();
+            if s.changed {
+                let word = if self.diff.is_some() {
+                    "changed"
+                } else {
+                    "starts here"
+                };
+                why.push(paint(BAD, word));
+            }
+            if s.edited {
+                why.push(paint(BAD, "call edited"));
+            }
+            if s.gated {
+                why.push(paint(WARN, "may run differently"));
+            }
+            if !s.inputs.is_empty() {
+                why.push(paint(PLACE, format_args!("via {}", some(&s.inputs, 4))));
+            }
+            let why = if why.is_empty() {
+                String::new()
+            } else {
+                format!("  ({})", why.join("; "))
+            };
+            println!("{}{}{why}", "  ".repeat(depth), nodes[s.node].name);
+            if let (Some(c), Some(inner)) = (self.repo.callee(workflow, s.node), &s.inner) {
+                self.print_steps(c, inner, depth + 1);
+            }
+        }
+    }
+}

@@ -1,0 +1,94 @@
+---
+name: waddle
+description: Navigate WDL workflows and trace what a change affects, using the `waddle` command. Use when working in a repository with .wdl files to find or read tasks and workflows, see what calls them, work out which downstream steps and final outputs an edit can change, explain where a workflow output comes from, review a WDL diff or branch, list the container images tasks run in, or choose which sprocket tests to run.
+---
+
+# waddle
+
+`waddle` reads every WDL file in the current git repository, follows imports
+and calls between them, and answers questions about the whole. It only reads
+files. Prefer it to text search for questions about structure: it knows that
+`call align_tasks.align as realign` runs the task `align`, and which
+section of a task each line is in.
+
+## Which command
+
+| Question | Command |
+|---|---|
+| What is in this repo or file? | `waddle list [PATH]`, `--long` for inputs and outputs |
+| Where is X defined, and what does it say? | `waddle find X --show` |
+| Which commands use this tool or flag? | `waddle grep --in command REGEX` |
+| What calls this task? What uses this struct? | `waddle callers X` |
+| What could change if I edit this task? | `waddle impact X` |
+| What did these edits change, and what do they break? | `waddle diff` |
+| What do these edits affect? | `waddle impact --diff --summary` |
+| Where does this final output come from? | `waddle why OUTPUT` |
+| How does this task reach that output? | `waddle why OUTPUT --from X` |
+| Which image does this task use? Which tasks use this image? | `waddle containers REGEX` |
+| Which tests should I run? | `waddle impact --diff --tests` |
+| What has no tests? | `waddle tests --missing` |
+
+If a name is defined in more than one file, use `file.wdl:name`. For outputs,
+use `workflow.output`.
+
+`diff` and `impact --diff` compare the files on disk with `HEAD`. Give them
+`REV`, `A..B`, or `main...` for what the current branch changed since it left
+`main`.
+
+## Editing a task
+
+1. Before: `waddle impact X`, to see which steps and final outputs depend on it.
+2. After: `waddle impact --diff`. Fix anything under "this breaks". Check that
+   the affected outputs are the ones you meant to change.
+3. `waddle impact --diff --tests` prints the relevant `sprocket test` commands,
+   and nothing if there are none. Look at them before running them: they run
+   the workflow's tasks, which can be slow and need containers.
+4. `sprocket check` for types and syntax, which waddle doesn't check.
+
+## Reviewing a branch
+
+1. `waddle diff main... --min results` lists what can change results, without
+   documentation and resource edits.
+2. `waddle impact --diff main... --summary` adds how many final outputs each
+   change reaches.
+3. For a surprising result, `waddle why OUTPUT --from X` shows the route.
+
+## Reading the answers
+
+- "Affected" means it could differ, not that it will. waddle doesn't read shell
+  commands, so a changed input is assumed to affect every output of a task.
+  Report it as "can affect", and read the command if it matters.
+- "Not affected" is only as good as what waddle could see. Pass on any
+  `not compared`, `incomplete` or `not traced` message, and don't report a
+  change as safe when there is one.
+- "Resources only" (memory, disk, retries) is not traced downstream, but too
+  little memory can still make the task fail.
+- Images from `waddle containers` assume workflow inputs at their defaults. One
+  with `~{...}` in it is only known at run time. Prefer this to searching for
+  `docker:`, which often holds only a variable.
+- Calls to imports outside the repository appear as steps, but nothing inside
+  them is visible.
+
+## JSON
+
+Every command except `impact --tests` and `skill` takes `--json`. Use it to
+count, filter or compare. `graph` is the whole repository and can be very
+large, so filter it rather than printing it.
+
+```sh
+# final outputs that a task can affect
+waddle impact X --json | jq -r '.entryPoints[] | .workflow, "  " + .affectedOutputs[]'
+
+# changes that can affect results, and the outputs each one reaches
+waddle impact --diff --json | jq '.changes[] | select(.effect == "results") | {id, reaches}'
+
+# problems the edits introduce, and gaps in the answer
+waddle impact --diff --json | jq '{broken, notCompared, skipped}'
+```
+
+An `id` is `file::kind::name`. `effect` is `formatting`, `docs`, `resources`,
+`type` or `results`.
+
+Exit codes: 0 for an answer, even if it lists broken calls; 1 when `list`,
+`find`, `grep` or `containers` matches nothing, or `why --from` finds no route; 2 for errors,
+such as an unknown name.

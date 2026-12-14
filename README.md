@@ -1,0 +1,187 @@
+# wdl-waddle
+
+Find, search, diff and trace the impact of changes in
+[WDL](https://openwdl.org) workflows.
+
+```console
+$ waddle impact mark_duplicates
+task mark_duplicates  tasks/align.wdl:13
+  called by workflow germline  main.wdl:13
+
+affected in workflow germline  main.wdl:6
+  mark_duplicates  (starts here)
+  call_variants  (via bam)
+  annotate  (via vcf)
+  outputs affected: 3 of 4
+    bam, duplicate_metrics, variants
+
+$ waddle why variants --from align
+output variants  in workflow germline  main.wdl:21
+  align
+  mark_duplicates  (via bam)
+  call_variants  (via bam)
+  annotate  (via vcf)
+```
+
+## Install
+
+```sh
+cargo install --path .
+```
+
+This installs the command as `waddle`.
+
+## Commands
+
+Run these anywhere in a git repository.
+
+| Command | Shows |
+|---|---|
+| `waddle list [PATH]` | Tasks, workflows, structs and enums. `--long` adds inputs and outputs |
+| `waddle find NAME...` | Definitions, steps, inputs and outputs by name. `*` is a wildcard, `--kind` filters, `--show` prints the source |
+| `waddle grep REGEX` | Matching lines, with the task and section each is in. `--in command` searches only commands |
+| `waddle callers NAME` | What calls a task or workflow, or uses a struct or enum |
+| `waddle diff [REVISIONS]` | What changed, whether it can change results, and the calls it breaks |
+| `waddle impact NAME` | Downstream steps, affected final outputs, and the tests that cover it |
+| `waddle impact --diff [REVISIONS]` | The same, for everything that changed. `--summary` leaves out the steps |
+| `waddle why OUTPUT` | The steps and workflow inputs a final output depends on. `--from NAME` shows the shortest way there from one task |
+| `waddle containers [REGEX]` | Every image and the tasks that run in it. `REGEX` picks images, version comments or tasks |
+| `waddle tests` | Which tasks and workflows have `sprocket test` definitions. `--missing` lists those without |
+| `waddle graph` | All definitions, calls, type uses, data flow and tests, as JSON |
+| `waddle skill` | Instructions for AI agents |
+
+When two files define the same name, use `file.wdl:name`.
+
+`REVISIONS` is one of:
+
+- `REV`: the files on disk compared with `REV`. This is the default, with `HEAD`.
+- `A..B`: `B` compared with `A`.
+- `A...B`: what `B` changed since it left `A`, as in a pull request. `main...`
+  means the current branch.
+
+Every command except `impact --tests` and `skill` takes `--json`. Output is coloured in a
+terminal; `--color never` or `NO_COLOR=1` turns that off.
+
+`list`, `find`, `grep` and `containers` exit with 1 when nothing matches, as does
+`why --from` when the output doesn't depend on that task. Errors exit with 2.
+
+## What counts as a change
+
+`diff` gives each change its strongest effect:
+
+| Effect | Changed |
+|---|---|
+| can change results | commands, outputs, workflow steps, the container, GPU and other accelerator settings, and any input or variable not listed below |
+| type definition | a struct or enum |
+| resources only | memory, CPU, disk, retries and other `runtime`, `requirements` and `hints` entries, and the inputs and variables that only feed them |
+| documentation only | `meta`, `parameter_meta` |
+| formatting or comments only | whitespace and WDL comments |
+
+`--min resources` hides the last two. `--min results` hides resources as well.
+
+`impact --diff` follows changes to results through the workflows. The others
+are listed but not followed:
+
+- A resource change can still make its own task fail, by running out of memory
+  for example, so the task's tests are listed. If the command can see the
+  resources it was given, through `~{task.cpu}`, `nproc` or `cpu_count`, the
+  change can affect results.
+- For a struct or enum, waddle names the tasks and workflows that use it.
+
+### Broken calls
+
+`diff` and `impact --diff` also report calls that the change breaks: a missing
+task, workflow or import, an output or input that no longer exists, or a
+required input that isn't passed. They don't check types; `sprocket check` does.
+
+### Tests
+
+`impact` lists [`sprocket test`](https://sprocket.bio) tests that target the
+changed definition or anything that calls it. To run just those after an edit:
+
+```sh
+waddle impact --diff --tests | sh
+```
+
+## Containers
+
+```console
+$ waddle containers deepvariant
+google/deepvariant:1.10.0
+  task make_examples  tasks/deepvariant.wdl:3  # CPU build
+  task call_variants  tasks/deepvariant.wdl:6  (one of 2)
+
+google/deepvariant:1.10.0-gpu
+  task call_variants  tasks/deepvariant.wdl:6  (one of 2)
+```
+
+waddle follows variables, structs, maps and call inputs to find each image,
+starting from the workflows that nothing calls, with their inputs at the
+defaults.
+
+- `(one of N)`: the task can run in several images, for example because of an
+  `if`. waddle lists them all without working out which conditions are true.
+- `(by default)`: a workflow input can change it.
+- `(not called)`: nothing in the repository calls the task, so inputs without a
+  default are unknown.
+- `~{...}` in an image: only known at run time, such as a value read from a file.
+
+The comment after the setting is shown too, as it often gives the version of an
+image pinned by digest.
+
+## What "affected" means
+
+Affected means *could* differ, not *will*. waddle doesn't look inside commands,
+so a task given a changed input is assumed to change all its outputs, and a
+changed default counts even where every call passes its own value.
+Sub-workflows are followed output by output, separately for each call.
+
+Some things are out of sight:
+
+- Imports from URLs and WDL 1.4 module paths. A step that calls one is treated
+  like a task. The exception is a `raw.githubusercontent.com` URL for a branch
+  of the repository you are in, going by its git remotes: that means the local
+  file.
+- Submodules at a commit your clone doesn't have. `diff` says which it
+  couldn't compare.
+- Files that don't parse. `diff` refuses to compare them; `impact NAME` and
+  `why` say that the answer is incomplete.
+
+## Agents
+
+`waddle skill` prints a [skill](skills/waddle/SKILL.md) that tells an agent when
+and how to use waddle. Point an agent at the command, or install the skill. For
+Claude Code:
+
+```sh
+mkdir -p ~/.claude/skills/waddle
+waddle skill > ~/.claude/skills/waddle/SKILL.md
+```
+
+## Graph JSON
+
+`dataFlow` has one entry per workflow. Its `edges` join `nodes` by `id`, and
+each has a `kind`:
+
+- `data`: the value is used. `fromOutput` and `toInput` name the call output
+  and input, where there is one.
+- `control`: an `if` or `scatter` around the target reads the value.
+- `order`: `after`, which passes no data.
+
+A call whose `to` is `null` goes to a definition waddle can't see.
+
+## Development
+
+```sh
+cargo test
+cargo build && uv run scripts/crosscheck.py tests/crosscheck
+```
+
+The second compares the answers of `impact` and `why` with ones worked out
+separately from [miniwdl](https://github.com/chanzuckerberg/miniwdl)'s reading
+of the same files. It takes any directory of WDL up to 1.2. Parsing is by
+sprocket's [`wdl-ast`](https://crates.io/crates/wdl-ast).
+
+## License
+
+[MIT](LICENSE)

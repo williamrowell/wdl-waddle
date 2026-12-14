@@ -1,0 +1,473 @@
+//! What changed between two versions, per definition and section, and whether
+//! it can change results.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use serde::Serialize;
+
+use crate::flow::{Edit, Seeds, Taint};
+use crate::model::{Arg, Def, Kind, Node, NodeKind, Section, sets_resources};
+use crate::repo::{DefId, Repo};
+
+/// The strongest effect a change can have, weakest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Effect {
+    /// Only whitespace or comments.
+    Formatting,
+    /// Only `meta` or `parameter_meta`.
+    Docs,
+    /// Only how much a task gets to run with: `runtime`, `requirements` and
+    /// `hints` other than the container and accelerators, and whatever feeds
+    /// nothing else.
+    Resources,
+    /// A struct or enum: reported, not traced.
+    Type,
+    Results,
+}
+
+impl Effect {
+    pub fn describe(self) -> &'static str {
+        match self {
+            Effect::Formatting => "formatting or comments only",
+            Effect::Docs => "documentation only",
+            Effect::Resources => "resources only: can affect whether it finishes",
+            Effect::Type => "type definition",
+            Effect::Results => "can change results",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    Added,
+    Removed,
+    Renamed,
+    Moved,
+    Modified,
+}
+
+impl Status {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Status::Added => "added",
+            Status::Removed => "removed",
+            Status::Renamed => "renamed",
+            Status::Moved => "moved",
+            Status::Modified => "modified",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Change {
+    pub status: Status,
+    pub old: Option<DefId>,
+    pub new: Option<DefId>,
+    pub parts: Vec<Part>,
+    pub effect: Effect,
+}
+
+/// The changes in one section.
+#[derive(Debug)]
+pub struct Part {
+    pub section: String,
+    /// What changed in it, and the effect. The name is empty for a section
+    /// that is compared as a whole.
+    pub entries: Vec<(String, Effect)>,
+}
+
+impl Part {
+    pub fn names(&self) -> Vec<String> {
+        let names = self.entries.iter().map(|(n, _)| n.clone());
+        names.filter(|n| !n.is_empty()).collect()
+    }
+}
+
+/// Leaves out changes weaker than `least`.
+pub fn keep(changes: &mut Vec<Change>, least: Effect) {
+    changes.retain(|c| c.effect >= least);
+    for c in changes {
+        for p in &mut c.parts {
+            p.entries.retain(|(_, effect)| *effect >= least);
+        }
+        c.parts.retain(|p| !p.entries.is_empty());
+    }
+}
+
+/// Everything that differs between two versions of a repo, apart from
+/// submodules that only one of them has.
+pub fn compare(old: &Repo, new: &Repo) -> Vec<Change> {
+    let key = |d: &Def| (d.file.clone(), d.kind, d.name.clone());
+    let index = |r: &Repo| -> BTreeMap<_, DefId> {
+        r.defs
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| !old.is_absent(&d.file) && !new.is_absent(&d.file))
+            .map(|(i, d)| (key(d), i))
+            .collect()
+    };
+    let (old_ids, new_ids) = (index(old), index(new));
+    let mut changes = Vec::new();
+    let mut removed: Vec<DefId> = Vec::new();
+    let mut added: Vec<DefId> = Vec::new();
+    for (key, o) in &old_ids {
+        match new_ids.get(key) {
+            Some(n) => changes.extend(modified(old, *o, new, *n)),
+            None => removed.push(*o),
+        }
+    }
+    added.extend(
+        new_ids
+            .iter()
+            .filter(|(key, _)| !old_ids.contains_key(key))
+            .map(|(_, n)| *n),
+    );
+    // the same body under another name or in another file
+    removed.retain(|o| {
+        let a = &old.defs[*o];
+        let same = |n: &DefId| {
+            let b = &new.defs[*n];
+            a.kind == b.kind && body(a) == body(b)
+        };
+        // prefer the one that kept its name
+        let found = added
+            .iter()
+            .position(|n| same(n) && new.defs[*n].name == a.name)
+            .or_else(|| added.iter().position(same));
+        let Some(at) = found else {
+            return true;
+        };
+        let n = added.remove(at);
+        // documentation can differ too
+        let docs = a
+            .kind
+            .callable()
+            .then(|| modified(old, *o, new, n))
+            .flatten();
+        let mut change = docs.unwrap_or(Change {
+            status: Status::Moved,
+            old: Some(*o),
+            new: Some(n),
+            parts: Vec::new(),
+            effect: Effect::Formatting,
+        });
+        change.status = if new.defs[n].name == a.name {
+            Status::Moved
+        } else {
+            Status::Renamed
+        };
+        changes.push(change);
+        false
+    });
+    let whole = |status, old, new, def: &Def| Change {
+        status,
+        old,
+        new,
+        parts: Vec::new(),
+        effect: if def.kind.callable() {
+            Effect::Results
+        } else {
+            Effect::Type
+        },
+    };
+    changes.extend(
+        removed
+            .iter()
+            .map(|o| whole(Status::Removed, Some(*o), None, &old.defs[*o])),
+    );
+    changes.extend(
+        added
+            .iter()
+            .map(|n| whole(Status::Added, None, Some(*n), &new.defs[*n])),
+    );
+    changes.sort_by_key(|c| {
+        let def = match (c.new, c.old) {
+            (Some(n), _) => &new.defs[n],
+            (None, Some(o)) => &old.defs[o],
+            (None, None) => unreachable!("a change has a side"),
+        };
+        (def.file.clone(), def.start)
+    });
+    changes
+}
+
+/// A definition's content apart from its own name and documentation.
+fn body(d: &Def) -> Vec<(&str, String)> {
+    let mut parts: Vec<(&str, String)> = d
+        .sections
+        .iter()
+        .filter(|s| !matches!(s.label, "meta" | "parameter_meta"))
+        .flat_map(|s| {
+            s.items.iter().map(|(name, text)| {
+                let text = if d.kind.callable() {
+                    text.clone()
+                } else {
+                    // the whole definition, name included
+                    text.replacen(&d.name, "", 1)
+                };
+                (s.label, format!("{name}={text}"))
+            })
+        })
+        .collect();
+    parts.extend(d.nodes.iter().map(|n| ("body", n.text.clone())));
+    parts.sort();
+    parts
+}
+
+type Items<'a> = BTreeMap<&'a str, BTreeMap<&'a str, &'a str>>;
+
+fn items(sections: &[Section]) -> Items<'_> {
+    let mut out: Items = BTreeMap::new();
+    for s in sections {
+        let entry = out.entry(s.label).or_default();
+        entry.extend(s.items.iter().map(|(n, t)| (n.as_str(), t.as_str())));
+    }
+    out
+}
+
+fn modified(old: &Repo, o: DefId, new: &Repo, n: DefId) -> Option<Change> {
+    let (a, b) = (&old.defs[o], &new.defs[n]);
+    let mut parts: Vec<Part> = Vec::new();
+    let (ai, bi) = (items(&a.sections), items(&b.sections));
+    let labels: BTreeSet<&str> = ai.keys().chain(bi.keys()).copied().collect();
+    let none = BTreeMap::new();
+    for label in labels {
+        let (x, y) = (
+            ai.get(label).unwrap_or(&none),
+            bi.get(label).unwrap_or(&none),
+        );
+        let names: BTreeSet<&str> = x.keys().chain(y.keys()).copied().collect();
+        let entries: Vec<(String, Effect)> = names
+            .into_iter()
+            .filter(|name| x.get(name) != y.get(name))
+            .map(|name| {
+                (
+                    name.to_string(),
+                    entry_effect((old, o), (new, n), label, name),
+                )
+            })
+            .collect();
+        if !entries.is_empty() {
+            parts.push(Part {
+                section: label.to_string(),
+                entries,
+            });
+        }
+    }
+    let mut body: BTreeMap<String, Effect> = BTreeMap::new();
+    for node in changed_nodes(old, o, new, n) {
+        let effect = node_effect((old, o), (new, n), &node);
+        if let Some(name) = node.body_name {
+            let known = body.entry(name).or_insert(effect);
+            *known = effect.max(*known);
+        }
+    }
+    if !body.is_empty() {
+        parts.push(Part {
+            section: "body".to_string(),
+            entries: body.into_iter().collect(),
+        });
+    }
+    let text = |r: &Repo, d: &Def| r.docs[&d.file].text(d).to_string();
+    if parts.is_empty() && text(old, a) == text(new, b) {
+        return None;
+    }
+    let effects = parts.iter().flat_map(|p| p.entries.iter().map(|(_, e)| *e));
+    Some(Change {
+        status: Status::Modified,
+        old: Some(o),
+        new: Some(n),
+        effect: effects.max().unwrap_or(Effect::Formatting),
+        parts,
+    })
+}
+
+/// The effect of changing one entry of a section.
+fn entry_effect(old: (&Repo, DefId), new: (&Repo, DefId), section: &str, name: &str) -> Effect {
+    let defs = [old, new].map(|(repo, id)| &repo.defs[id]);
+    if !defs[0].kind.callable() {
+        return Effect::Type;
+    }
+    let resources = match section {
+        "meta" | "parameter_meta" => return Effect::Docs,
+        "runtime" | "requirements" | "hints" => {
+            sets_resources(name) && !defs.iter().any(|d| d.reads_resources)
+        }
+        "input" | "variables" => value_sets_resources(old, new, name),
+        _ => false,
+    };
+    if resources {
+        Effect::Resources
+    } else {
+        Effect::Results
+    }
+}
+
+/// Whether an input or variable only sets resources, in each version that
+/// has it.
+fn value_sets_resources(old: (&Repo, DefId), new: (&Repo, DefId), name: &str) -> bool {
+    [old, new].into_iter().all(|(repo, id)| {
+        let def = &repo.defs[id];
+        let declared = def.nodes.iter().any(|n| n.name == name)
+            || def.sections.iter().any(|s| {
+                matches!(s.label, "input" | "variables") && s.items.iter().any(|(n, _)| n == name)
+            });
+        !declared || repo.only_resources(id, name)
+    })
+}
+
+fn node_effect(old: (&Repo, DefId), new: (&Repo, DefId), node: &ChangedNode) -> Effect {
+    let resources = match (&node.edit, node.node, &node.body_name) {
+        (Edit::Args(names), Some(i), _) => {
+            let callee = new.0.callee(new.1, i);
+            callee.is_some_and(|c| names.iter().all(|n| new.0.only_resources(c, n)))
+        }
+        (Edit::Whole, _, Some(name)) if node.value => value_sets_resources(old, new, name),
+        _ => false,
+    };
+    if resources {
+        Effect::Resources
+    } else {
+        Effect::Results
+    }
+}
+
+struct ChangedNode {
+    /// Index in the new workflow; `None` if removed.
+    node: Option<usize>,
+    /// Its name, unless it is an input or output (reported as a section).
+    body_name: Option<String>,
+    /// It is a variable, not a step or `scatter`.
+    value: bool,
+    edit: Edit,
+}
+
+/// Workflow statements that were added, removed or edited, or whose call now
+/// goes to a different definition.
+fn changed_nodes(old: &Repo, o: DefId, new: &Repo, n: DefId) -> Vec<ChangedNode> {
+    type Key = (&'static str, String, usize);
+    let keyed = |repo: &Repo, id: DefId| -> HashMap<Key, usize> {
+        let mut seen: HashMap<(&'static str, String), usize> = HashMap::new();
+        repo.defs[id]
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(i, node)| {
+                let kind = match node.kind {
+                    NodeKind::Input => "input",
+                    NodeKind::Output => "output",
+                    NodeKind::Scatter => "scatter",
+                    NodeKind::Variable => "variable",
+                    NodeKind::Step { .. } => "step",
+                };
+                let count = seen.entry((kind, node.name.clone())).or_default();
+                *count += 1;
+                ((kind, node.name.clone(), *count), i)
+            })
+            .collect()
+    };
+    let retargeted = |x: usize, y: usize| match (old.callee(o, x), new.callee(n, y)) {
+        (None, Some(b)) if old.is_absent(&new.defs[b].file) => false,
+        (Some(a), None) if new.is_absent(&old.defs[a].file) => false,
+        (Some(a), Some(b)) => {
+            let (a, b) = (&old.defs[a], &new.defs[b]);
+            a.file != b.file && body(a) != body(b)
+        }
+        (None, None) => false,
+        _ => true,
+    };
+    let (a, b) = (keyed(old, o), keyed(new, n));
+    let mut out = Vec::new();
+    let name = |key: &Key| (!matches!(key.0, "input" | "output")).then(|| key.1.clone());
+    for (key, y) in &b {
+        let edit = match a.get(key) {
+            Some(x) if !retargeted(*x, *y) => edit(&old.defs[o].nodes[*x], &new.defs[n].nodes[*y]),
+            _ => Some(Edit::Whole),
+        };
+        out.extend(edit.map(|edit| ChangedNode {
+            node: Some(*y),
+            body_name: name(key),
+            value: key.0 == "variable",
+            edit,
+        }));
+    }
+    out.extend(
+        a.keys()
+            .filter(|k| !b.contains_key(*k))
+            .map(|key| ChangedNode {
+                node: None,
+                body_name: name(key),
+                value: key.0 == "variable",
+                edit: Edit::Whole,
+            }),
+    );
+    out
+}
+
+/// How two versions of a statement differ, if they do.
+fn edit(a: &Node, b: &Node) -> Option<Edit> {
+    if a.text == b.text {
+        return None;
+    }
+    match (&a.kind, &b.kind) {
+        (
+            NodeKind::Step {
+                args: x, head: h, ..
+            },
+            NodeKind::Step {
+                args: y, head: k, ..
+            },
+        ) if h == k => {
+            let given = |args: &[Arg]| -> BTreeSet<(String, String)> {
+                let pairs = args.iter().map(|a| (a.name.clone(), a.text.clone()));
+                pairs.collect()
+            };
+            let changed = &given(x) ^ &given(y);
+            let names: BTreeSet<String> = changed.into_iter().map(|(name, _)| name).collect();
+            // the same arguments in another order
+            (!names.is_empty()).then_some(Edit::Args(names))
+        }
+        _ => Some(Edit::Whole),
+    }
+}
+
+/// The starting points for tracing `changes` through the new version.
+pub fn seeds(old: &Repo, new: &Repo, changes: &[Change]) -> Seeds {
+    let mut seeds = Seeds::default();
+    for c in changes {
+        let (Some(n), Effect::Results) = (c.new, c.effect) else {
+            continue;
+        };
+        match (new.defs[n].kind, c.old) {
+            (Kind::Workflow, Some(o)) => {
+                let nodes = changed_nodes(old, o, new, n)
+                    .into_iter()
+                    .filter(|s| node_effect((old, o), (new, n), s) == Effect::Results)
+                    .filter_map(|s| Some((s.node?, s.edit)))
+                    .collect();
+                seeds.nodes.insert(n, nodes);
+            }
+            (Kind::Task, _) => {
+                // an edit to one output leaves the others alone
+                let results: Vec<&Part> = c
+                    .parts
+                    .iter()
+                    .filter(|p| p.entries.iter().any(|(_, e)| *e == Effect::Results))
+                    .collect();
+                let taint = match results.as_slice() {
+                    [p] if p.section == "output" && c.status == Status::Modified => {
+                        Taint::Some(p.names().into_iter().collect())
+                    }
+                    _ => Taint::All,
+                };
+                seeds.defs.insert(n, taint);
+            }
+            _ => {
+                seeds.defs.insert(n, Taint::All);
+            }
+        }
+    }
+    seeds
+}
