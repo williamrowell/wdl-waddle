@@ -7,6 +7,7 @@ use anyhow::{Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::{Value, json};
 
+use waddle::blame::{self, Blame};
 use waddle::broken::Broken;
 use waddle::containers::{self, Image};
 use waddle::coverage::{self, Test};
@@ -126,6 +127,15 @@ enum Command {
         /// List every workflow input it depends on
         #[arg(short, long)]
         all: bool,
+    },
+    /// Show which edits can have changed a workflow output
+    Blame {
+        /// `output`, `workflow.output` or `file.wdl:workflow.output`
+        output: String,
+        /// A revision to compare the files on disk with, `A..B`, or `A...B`
+        /// for what B changed since it left A
+        #[arg(default_value = "HEAD")]
+        revisions: String,
     },
     /// Show which image each task runs in
     ///
@@ -396,16 +406,9 @@ fn run(cli: Cli) -> Result<bool> {
                 if i > 0 {
                     println!();
                 }
-                let d = &repo.defs[*workflow];
-                let line = d.outputs.iter().find(|p| p.name == *output);
-                println!(
-                    "{}  in {}  {}",
-                    titled("output", output),
-                    titled("workflow", &d.name),
-                    place(&d.file, line.map_or(d.line, |p| p.line))
-                );
+                print_output(&repo, *workflow, output);
                 match path {
-                    Some(Some(path)) => print_path(&layout, &path),
+                    Some(Some(path)) => print_path(&layout, &path, 1),
                     Some(None) => {
                         println!("  doesn't depend on {}", from.as_deref().unwrap_or(""));
                     }
@@ -416,6 +419,46 @@ fn run(cli: Cli) -> Result<bool> {
                 emit(json!({"outputs": out, "skipped": json::skipped(&repo)}));
             } else {
                 print_incomplete(&repo);
+            }
+            Ok(any)
+        }
+        Command::Blame { output, revisions } => {
+            let diff = Diff::new(&root, &revisions, None)?;
+            let found = why::outputs(&diff.new, &output);
+            if found.is_empty() {
+                if !why::outputs(&diff.old, &output).is_empty() {
+                    bail!("output `{output}` was removed");
+                }
+                bail!("no workflow has an output `{output}`; try `waddle find {output}`");
+            }
+            if !cli.json {
+                diff.print_not_compared();
+            }
+            let mut any = false;
+            let mut out = Vec::new();
+            for (i, (workflow, output)) in found.iter().enumerate() {
+                let layout = Layout::new(&diff.new, *workflow);
+                let (old, new) = (&diff.old, &diff.new);
+                let blame = blame::blame(old, new, &diff.changes, &layout, *workflow, output);
+                any |= !blame.causes.is_empty() || !blame.types.is_empty();
+                if cli.json {
+                    out.push(blame_json(&diff, &layout, *workflow, output, &blame));
+                } else {
+                    if i > 0 {
+                        println!();
+                    }
+                    print_output(new, *workflow, output);
+                    print_blame(&diff, &layout, &blame);
+                }
+            }
+            if cli.json {
+                emit(json!({
+                    "outputs": out,
+                    "broken": diff.broken_json(),
+                    "notCompared": diff.not_compared(),
+                }));
+            } else {
+                print_broken(&diff.new, &diff.broken);
             }
             Ok(any)
         }
@@ -952,15 +995,118 @@ fn path_steps(layout: &Layout, path: &[(usize, Via)]) -> Vec<(usize, Option<Via>
     steps
 }
 
-fn print_path(layout: &Layout, path: &[(usize, Via)]) {
+fn print_output(repo: &Repo, workflow: DefId, output: &str) {
+    let d = &repo.defs[workflow];
+    let port = d.outputs.iter().find(|p| p.name == output);
+    println!(
+        "{}  in {}  {}",
+        titled("output", output),
+        titled("workflow", &d.name),
+        place(&d.file, port.map_or(d.line, |p| p.line))
+    );
+}
+
+fn print_blame(diff: &Diff, layout: &Layout, blame: &Blame) {
+    if blame.causes.is_empty() {
+        println!("  no traced change can affect it");
+    } else {
+        println!(
+            "  {} of {} can affect it, nearest first",
+            blame.causes.len(),
+            plural(diff.changes.len(), "change")
+        );
+    }
+    for cause in &blame.causes {
+        let c = cause.change;
+        let new = c.new.expect("a cause is in the new version");
+        println!(
+            "\n{} {}",
+            paint(style::status(c.status), c.status.as_str()),
+            label(&diff.new, new)
+        );
+        for (section, names) in &cause.parts {
+            let names = if names.is_empty() {
+                String::new()
+            } else {
+                format!(": {}", some(names, 8))
+            };
+            println!("  {}{names}", paint(SECTION, section));
+        }
+        if path_steps(layout, &cause.path).is_empty() {
+            println!("  reaches it directly");
+        } else {
+            println!("  reaches it through");
+            print_path(layout, &cause.path, 2);
+        }
+    }
+    for c in &blame.types {
+        println!(
+            "\n{} {}\n  {}",
+            paint(style::status(c.status), c.status.as_str()),
+            label(&diff.new, c.new.expect("only new types are kept")),
+            paint(WARN, "not traced, but used by steps that feed this output")
+        );
+    }
+}
+
+fn blame_json(diff: &Diff, layout: &Layout, workflow: DefId, output: &str, blame: &Blame) -> Value {
+    let causes: Vec<Value> = blame
+        .causes
+        .iter()
+        .map(|cause| {
+            let mut v = json::change(&diff.old, &diff.new, cause.change);
+            let parts = cause.parts.iter();
+            v["parts"] = parts
+                .map(|(section, names)| json!({"section": section, "names": names}))
+                .collect();
+            v["path"] = path_json(&diff.new, layout, &cause.path);
+            v
+        })
+        .collect();
+    let types = blame.types.iter();
+    let types: Vec<Value> = types
+        .map(|c| json::change(&diff.old, &diff.new, c))
+        .collect();
+    json!({
+        "workflow": json::id_of(&diff.new, workflow),
+        "output": output,
+        "causes": causes,
+        "notTraced": types,
+    })
+}
+
+fn print_path(layout: &Layout, path: &[(usize, Via)], depth: usize) {
     for (p, via) in path_steps(layout, path) {
         let via = match via {
             Some(Via::Input(name)) => paint(PLACE, format_args!("  (via {name})")),
             Some(Via::Control) => paint(WARN, "  (may run differently)"),
             _ => String::new(),
         };
-        println!("  {}{via}", layout.points[p].path.join(" > "));
+        println!(
+            "{}{}{via}",
+            "  ".repeat(depth),
+            layout.points[p].path.join(" > ")
+        );
     }
+}
+
+fn step_json(repo: &Repo, layout: &Layout, p: usize) -> Value {
+    let point = &layout.points[p];
+    let runs = point.runs.last().copied().flatten();
+    json!({"path": point.path, "line": point.line, "runs": runs.map(|r| json::id_of(repo, r))})
+}
+
+fn path_json(repo: &Repo, layout: &Layout, path: &[(usize, Via)]) -> Value {
+    let steps = path_steps(layout, path).into_iter().map(|(p, via)| {
+        let mut v = step_json(repo, layout, p);
+        v["viaInput"] = match &via {
+            Some(Via::Input(name)) => json!(name),
+            _ => Value::Null,
+        };
+        v["conditional"] = json!(via == Some(Via::Control));
+        v
+    });
+    steps.collect()
 }
 
 fn why_json(
@@ -970,27 +1116,9 @@ fn why_json(
     output: &str,
     path: Option<Option<Vec<(usize, Via)>>>,
 ) -> Value {
-    let step = |p: usize| {
-        let point = &layout.points[p];
-        let runs = point.runs.last().copied().flatten();
-        json!({
-            "path": point.path, "line": point.line, "runs": runs.map(|r| json::id_of(repo, r)),
-        })
-    };
     let mut v = json!({"workflow": json::id_of(repo, workflow), "output": output});
     if let Some(path) = path {
-        v["path"] = path.map_or(Value::Null, |path| {
-            let steps = path_steps(layout, &path).into_iter().map(|(p, via)| {
-                let mut v = step(p);
-                v["viaInput"] = match &via {
-                    Some(Via::Input(name)) => json!(name),
-                    _ => Value::Null,
-                };
-                v["conditional"] = json!(via == Some(Via::Control));
-                v
-            });
-            steps.collect()
-        });
+        v["path"] = path.map_or(Value::Null, |path| path_json(repo, layout, &path));
         return v;
     }
     let feeding = layout.feeding(output);
@@ -998,7 +1126,7 @@ fn why_json(
     v["steps"] = feeding
         .iter()
         .filter(|p| of(p) == What::Step)
-        .map(|p| step(*p))
+        .map(|p| step_json(repo, layout, *p))
         .collect();
     v["inputs"] = feeding
         .iter()

@@ -1,6 +1,6 @@
 ---
 name: waddle
-description: Navigate WDL workflows and trace what a change affects, using the `waddle` command. Use when working in a repository with .wdl files to find or read tasks and workflows, see what calls them, work out which downstream steps and final outputs an edit can change, explain where a workflow output comes from, review a WDL diff or branch, list the container images tasks run in, or choose which sprocket tests to run.
+description: Navigate WDL workflows and trace what a change affects, using the `waddle` command. Use when working in a repository with .wdl files to find or read tasks and workflows, see what calls them, work out which downstream steps and final outputs an edit can change, explain where a workflow output comes from or why it changed, review a WDL diff or branch, list the container images tasks run in, or choose which sprocket tests to run.
 ---
 
 # waddle
@@ -23,6 +23,7 @@ section of a task each line is in.
 | What did these edits change, and what do they break? | `waddle diff` |
 | What do these edits affect? | `waddle impact --diff --summary` |
 | Where does this final output come from? | `waddle why OUTPUT` |
+| An output changed. Which edits could have done it? | `waddle blame OUTPUT` |
 | How does this task reach that output? | `waddle why OUTPUT --from X` |
 | Which image does this task use? Which tasks use this image? | `waddle containers REGEX` |
 | Which tests should I run? | `waddle impact --diff --tests` |
@@ -52,6 +53,16 @@ use `workflow.output`.
 2. `waddle impact --diff main... --summary` adds how many final outputs each
    change reaches.
 3. For a surprising result, `waddle why OUTPUT --from X` shows the route.
+
+## Explaining a changed output
+
+1. `waddle blame OUTPUT REV`, where `REV` made the old result. `A..B` compares
+   two versions. It lists only the edits that can reach the output, nearest
+   first, with the route each one takes.
+2. Read those edits with `git diff`. They are suspects, not proof: a list of one
+   still doesn't show that the edit did it.
+3. If it lists none, look outside the WDL: the input files, the values passed to
+   the workflow, and the tools behind container tags that can move.
 
 ## Reading the answers
 
@@ -90,5 +101,5 @@ An `id` is `file::kind::name`. `effect` is `formatting`, `docs`, `resources`,
 `type` or `results`.
 
 Exit codes: 0 for an answer, even if it lists broken calls; 1 when `list`,
-`find`, `grep` or `containers` matches nothing, or `why --from` finds no route; 2 for errors,
+`find`, `grep` or `containers` matches nothing, `why --from` finds no route, or `blame` finds no edit; 2 for errors,
 such as an unknown name.

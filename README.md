@@ -45,6 +45,7 @@ Run these anywhere in a git repository.
 | `waddle impact NAME` | Downstream steps, affected final outputs, and the tests that cover it |
 | `waddle impact --diff [REVISIONS]` | The same, for everything that changed. `--summary` leaves out the steps |
 | `waddle why OUTPUT` | The steps and workflow inputs a final output depends on. `--from NAME` shows the shortest way there from one task |
+| `waddle blame OUTPUT [REVISIONS]` | The edits that can have changed a final output, and how each one reaches it |
 | `waddle containers [REGEX]` | Every image and the tasks that run in it. `REGEX` picks images, version comments or tasks |
 | `waddle tests` | Which tasks and workflows have `sprocket test` definitions. `--missing` lists those without |
 | `waddle graph` | All definitions, calls, type uses, data flow and tests, as JSON |
@@ -62,8 +63,9 @@ When two files define the same name, use `file.wdl:name`.
 Every command except `impact --tests` and `skill` takes `--json`. Output is coloured in a
 terminal; `--color never` or `NO_COLOR=1` turns that off.
 
-`list`, `find`, `grep` and `containers` exit with 1 when nothing matches, as does
-`why --from` when the output doesn't depend on that task. Errors exit with 2.
+`list`, `find`, `grep` and `containers` exit with 1 when nothing matches, as do
+`why --from` when the output doesn't depend on that task and `blame` when no edit
+can affect the output. Errors exit with 2.
 
 ## What counts as a change
 
@@ -87,6 +89,32 @@ are listed but not followed:
   resources it was given, through `~{task.cpu}`, `nproc` or `cpu_count`, the
   change can affect results.
 - For a struct or enum, waddle names the tasks and workflows that use it.
+
+### Finding what changed an output
+
+```console
+$ waddle blame variants main...
+output variants  in workflow germline  main.wdl:21
+  2 of 3 changes can affect it, nearest first
+
+modified task call_variants  tasks/variants.wdl:3
+  runtime: docker
+  reaches it through
+    call_variants
+    annotate  (via vcf)
+
+modified workflow germline  main.wdl:6
+  body: align
+  reaches it through
+    align
+    mark_duplicates  (via bam)
+    call_variants  (via bam)
+    annotate  (via vcf)
+```
+
+`blame` leaves out edits that can't reach the output, and shows only the parts
+of each definition that can. It narrows down the suspects; it can't tell which
+one did it. Data, inputs and tools outside the WDL can change an output too.
 
 ### Broken calls
 

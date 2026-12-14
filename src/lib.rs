@@ -1,3 +1,4 @@
+pub mod blame;
 pub mod broken;
 pub mod containers;
 pub mod coverage;

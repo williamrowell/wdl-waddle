@@ -5,7 +5,7 @@
 //! sub-workflow keeps its callers apart, and the values are joined into one
 //! graph to walk from the output.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use crate::model::{Kind, NodeKind, Ref};
 use crate::repo::{DefId, Repo};
@@ -46,6 +46,7 @@ pub enum Via {
 
 pub struct Layout<'a> {
     repo: &'a Repo,
+    workflow: DefId,
     pub points: Vec<Point>,
     outputs: HashMap<String, usize>,
 }
@@ -69,6 +70,7 @@ impl<'a> Layout<'a> {
     pub fn new(repo: &'a Repo, workflow: DefId) -> Self {
         let mut layout = Layout {
             repo,
+            workflow,
             points: Vec::new(),
             outputs: HashMap::new(),
         };
@@ -210,11 +212,32 @@ impl<'a> Layout<'a> {
     /// The shortest way from something that runs `source` to `output`: the
     /// points on it in order, each with how the one before reaches it.
     pub fn path(&self, source: DefId, output: &str) -> Option<Vec<(usize, Via)>> {
-        let (seen, next) = self.search(output, |p| {
+        self.path_from(output, |p| {
             p.what == What::Step && p.runs.contains(&Some(source))
-        });
+        })
+    }
+
+    /// The shortest way to `output` from any of some statements of a workflow.
+    pub fn path_from_nodes(
+        &self,
+        workflow: DefId,
+        nodes: &BTreeSet<usize>,
+        output: &str,
+    ) -> Option<Vec<(usize, Via)>> {
+        self.path_from(output, |p| {
+            let (node, calls) = p.order.split_last().expect("every point has a place");
+            let inside = match calls.len() {
+                0 => Some(self.workflow),
+                depth => p.runs[depth - 1],
+            };
+            inside == Some(workflow) && nodes.contains(node)
+        })
+    }
+
+    fn path_from(&self, output: &str, start: impl Fn(&Point) -> bool) -> Option<Vec<(usize, Via)>> {
+        let (seen, next) = self.search(output, &start);
         let mut at = *seen.last()?;
-        if !self.points[at].runs.contains(&Some(source)) {
+        if !start(&self.points[at]) {
             return None;
         }
         let mut out = vec![(at, Via::Value)];

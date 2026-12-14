@@ -820,6 +820,7 @@ fn commands_in_the_skill_work() {
             .map(|word| match word {
                 "X" => "t",
                 "OUTPUT" => "o",
+                "REV" => "HEAD",
                 "REGEX" if command.contains("containers") => "img",
                 "REGEX" => "sort",
                 "[PATH]" => "a.wdl",
@@ -828,7 +829,9 @@ fn commands_in_the_skill_work() {
             .collect();
         let out = repo.run(&args);
         let err = String::from_utf8_lossy(&out.stderr);
-        assert!(out.status.success(), "{command}: {err}");
+        // nothing has been edited
+        let expected = if command.contains("blame") { 1 } else { 0 };
+        assert_eq!(out.status.code(), Some(expected), "{command}: {err}");
     }
 }
 
@@ -933,4 +936,71 @@ task t { input { String registry  String tag = \"1\" } command <<< >>> runtime {
         repo.text(&["containers"]),
         "~{registry}/x:1\n  task t  a.wdl:2  (not called)\n"
     );
+}
+
+#[test]
+fn blame_lists_only_edits_that_reach_the_output() {
+    let lib = format!(
+        "version 1.0\nstruct S {{\n  Int n\n}}\n{}{}{}",
+        task("a"),
+        task("b"),
+        task("c")
+    );
+    let main = "version 1.0
+import \"lib.wdl\" as lib
+workflow w {
+  input { File f  File g  S s }
+  call lib.a { input: x = f }
+  call lib.b { input: x = a.out }
+  call lib.c { input: x = g }
+  Int n = s.n
+  output { File one = b.out  File two = c.out  File three = a.log }
+}
+";
+    let repo = Repo::new(&[("lib.wdl", &lib), ("main.wdl", main)]);
+    repo.commit();
+    let causes = |output: &str| -> Vec<String> {
+        let v = repo.json(&["blame", output]);
+        let causes = v["outputs"][0]["causes"].as_array().unwrap().iter();
+        causes
+            .map(|c| {
+                let parts = c["parts"].as_array().unwrap().iter();
+                let parts: Vec<String> = parts
+                    .map(|p| format!("{}={}", s(&p["section"]), names(&p["names"]).join(",")))
+                    .collect();
+                let path = c["path"].as_array().unwrap().iter();
+                let path: Vec<String> = path.map(|p| names(&p["path"]).join("/")).collect();
+                format!("{} [{}] {}", s(&c["name"]), parts.join(" "), path.join(">"))
+            })
+            .collect()
+    };
+    assert_eq!(repo.run(&["blame", "one"]).status.code(), Some(1));
+
+    // a command, one output, and two calls of which one matters
+    let edited = lib.replacen("echo", "date", 1);
+    repo.write("lib.wdl", &edited);
+    repo.write(
+        "main.wdl",
+        &main
+            .replace("x = a.out", "x = a.log")
+            .replace("x = g", "x = f"),
+    );
+    assert_eq!(causes("one"), ["w [body=b] b", "a [command=] a>b"]);
+    assert_eq!(causes("two"), ["w [body=c] c"]);
+    assert_eq!(causes("w.three"), ["a [command=] a"]);
+
+    // an edit to one output of a task
+    repo.write("lib.wdl", &lib.replacen("\"l\"", "\"m\"", 1));
+    repo.write("main.wdl", main);
+    assert!(causes("one").is_empty());
+    assert_eq!(causes("three"), ["a [output=log] a"]);
+
+    // structs are not traced, but not hidden either
+    repo.write("lib.wdl", &lib.replace("Int n", "Int n\n  Int m"));
+    let out = repo.text(&["blame", "one"]);
+    assert!(out.contains("not traced, but used by"), "{out}");
+    let removed = main.replace("File two = c.out", "");
+    repo.write("main.wdl", &removed);
+    let err = String::from_utf8(repo.run(&["blame", "two"]).stderr).unwrap();
+    assert!(err.contains("output `two` was removed"), "{err}");
 }

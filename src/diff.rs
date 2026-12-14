@@ -406,6 +406,70 @@ fn changed_nodes(old: &Repo, o: DefId, new: &Repo, n: DefId) -> Vec<ChangedNode>
     out
 }
 
+/// One edit within a changed definition, by itself.
+pub struct Piece {
+    /// `command`, `input`, `body`...
+    pub section: &'static str,
+    /// Empty for a section that is compared as a whole.
+    pub name: String,
+    /// Its statement, in a workflow.
+    pub node: Option<usize>,
+    pub seeds: Seeds,
+}
+
+/// The edits in a modified definition that can change results. Nothing for
+/// one that was added.
+pub fn pieces(old: &Repo, new: &Repo, change: &Change) -> Vec<Piece> {
+    let (Some(o), Some(n)) = (change.old, change.new) else {
+        return Vec::new();
+    };
+    let def = &new.defs[n];
+    if def.kind == Kind::Workflow {
+        let mut nodes = changed_nodes(old, o, new, n);
+        nodes.sort_by_key(|c| c.node);
+        return nodes
+            .into_iter()
+            .filter(|c| node_effect((old, o), (new, n), c) == Effect::Results)
+            .filter_map(|c| {
+                let node = c.node?;
+                let mut seeds = Seeds::default();
+                seeds.nodes.insert(n, [(node, c.edit)].into());
+                Some(Piece {
+                    section: match def.nodes[node].kind {
+                        NodeKind::Input => "input",
+                        NodeKind::Output => "output",
+                        _ => "body",
+                    },
+                    name: def.nodes[node].name.clone(),
+                    node: Some(node),
+                    seeds,
+                })
+            })
+            .collect();
+    }
+    let sections = old.defs[o].sections.iter().chain(&def.sections);
+    let labels: BTreeMap<&str, &'static str> = sections.map(|s| (s.label, s.label)).collect();
+    let mut out = Vec::new();
+    for part in &change.parts {
+        for (name, _) in part.entries.iter().filter(|(_, e)| *e == Effect::Results) {
+            let taint = if part.section == "output" {
+                Taint::Some([name.clone()].into())
+            } else {
+                Taint::All
+            };
+            let mut seeds = Seeds::default();
+            seeds.defs.insert(n, taint);
+            out.push(Piece {
+                section: labels[part.section.as_str()],
+                name: name.clone(),
+                node: None,
+                seeds,
+            });
+        }
+    }
+    out
+}
+
 /// How two versions of a statement differ, if they do.
 fn edit(a: &Node, b: &Node) -> Option<Edit> {
     if a.text == b.text {
