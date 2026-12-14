@@ -11,9 +11,6 @@ files. Prefer it to text search for questions about structure: it knows that
 `call align_tasks.align as realign` runs the task `align`, and which
 section of a task each line is in.
 
-This describes waddle 0.2.0. If `waddle --version` says otherwise, follow the
-output of `waddle skill` instead, and suggest updating this file from it.
-
 ## Which command
 
 | Question | Command |

@@ -267,8 +267,9 @@ mkdir -p ~/.claude/skills/waddle
 waddle skill > ~/.claude/skills/waddle/SKILL.md
 ```
 
-Run the second line again after updating waddle. The skill names the version it
-describes, so an agent can tell when it is out of date.
+Run the second line again after updating waddle. The printed skill names the
+version and commit that it came from, as in `waddle --version`, so an agent can
+tell when it is out of date.
 
 ## Graph JSON
 
@@ -283,9 +284,6 @@ each has a `kind`:
 A call whose `to` is `null` goes to a definition waddle can't see.
 
 ## Development
-
-Raise the version in `Cargo.toml` and in the skill with every push that changes
-what waddle does or prints.
 
 ```sh
 cargo test

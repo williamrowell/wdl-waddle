@@ -995,8 +995,10 @@ fn commands_in_the_skill_work() {
     repo.git(&["branch", "-M", "main"]);
     let skill = repo.text(&["skill"]);
     assert!(skill.starts_with("---\nname: waddle\ndescription: "));
-    let version = concat!("This describes waddle ", env!("CARGO_PKG_VERSION"), ". ");
-    assert!(skill.contains(version), "the skill is for another version");
+    let version = repo.text(&["--version"]);
+    let version = version.trim().strip_prefix("wdl-waddle ").unwrap();
+    assert!(version.starts_with(env!("CARGO_PKG_VERSION")));
+    assert!(skill.contains(&format!("printed by waddle {version}. ")));
     let mut commands: Vec<&str> = skill
         .split('`')
         .chain(skill.lines())

@@ -21,9 +21,12 @@ use waddle::style::{self, BAD, GOOD, KIND, MATCH, NAME, PLACE, SECTION, WARN, pa
 use waddle::why::{self, Layout, Via, What};
 use waddle::{broken, json, search};
 
+/// With the commit it was built from.
+const VERSION: &str = env!("WADDLE_VERSION");
+
 /// Find, search, diff and trace the impact of changes in WDL workflows.
 #[derive(Parser)]
-#[command(version, after_long_help = config::HELP)]
+#[command(version = VERSION, after_long_help = config::HELP)]
 struct Cli {
     /// Directory to look in [default: the git repository around the current one]
     #[arg(short = 'C', long, global = true, value_name = "DIR")]
@@ -211,7 +214,15 @@ fn main() -> ExitCode {
 /// Returns whether anything was found.
 fn run(cli: Cli) -> Result<bool> {
     if matches!(cli.command, Command::Skill) {
-        print!("{}", include_str!("../skills/waddle/SKILL.md"));
+        let skill = include_str!("../skills/waddle/SKILL.md");
+        let (intro, rest) = skill.split_once("\n## ").expect("the skill has sections");
+        println!(
+            "{intro}
+This was printed by waddle {VERSION}. If `waddle --version` says otherwise,
+follow the output of `waddle skill` instead, and suggest updating this file
+from it."
+        );
+        print!("\n## {rest}");
         return Ok(true);
     }
     let root = match &cli.root {
