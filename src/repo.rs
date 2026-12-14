@@ -171,6 +171,36 @@ fn read_blobs<'a>(root: &Path, blobs: impl Iterator<Item = &'a str>) -> Result<V
     Ok(sources)
 }
 
+/// The submodules that are not checked out, at any depth.
+fn find_absent(root: &Path, prefix: &str, absent: &mut Vec<(String, String)>) {
+    let modules = git(
+        root,
+        &["config", "-f", ".gitmodules", "--get-regexp", r"\.path$"],
+    );
+    for line in modules.unwrap_or_default().lines() {
+        let Some((_, path)) = line.split_once(' ') else {
+            continue;
+        };
+        // `.gitmodules` can still list one that was removed
+        let Ok(commit) = git(root, &["rev-parse", "--verify", &format!(":{path}")]) else {
+            continue;
+        };
+        let full = format!("{prefix}{path}");
+        let checkout = root.join(path);
+        // a clone that failed partway leaves only `.git`
+        let has_files = std::fs::read_dir(&checkout)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|entry| entry.file_name() != ".git");
+        if has_files {
+            find_absent(&checkout, &format!("{full}/"), absent);
+        } else {
+            absent.push((full, commit.trim().to_string()));
+        }
+    }
+}
+
 /// The last commit two branches share; an empty name means `HEAD`.
 pub fn merge_base(root: &Path, a: &str, b: &str) -> Result<String> {
     let base = git(root, &["merge-base", "--end-of-options", a, b])
@@ -196,23 +226,7 @@ impl Repo {
             }
         }
         let mut repo = Self::new(root, files);
-        let modules = git(
-            root,
-            &["config", "-f", ".gitmodules", "--get-regexp", r"\.path$"],
-        );
-        repo.absent = modules
-            .unwrap_or_default()
-            .lines()
-            .filter_map(|l| Some(l.split_once(' ')?.1.to_string()))
-            .filter(|path| {
-                let mut entries = std::fs::read_dir(root.join(path)).into_iter().flatten();
-                entries.next().is_none()
-            })
-            .map(|path| {
-                let commit = git(root, &["rev-parse", &format!(":{path}")]);
-                (path, commit.unwrap_or_default().trim().to_string())
-            })
-            .collect();
+        find_absent(root, "", &mut repo.absent);
         Ok(repo)
     }
 
@@ -397,6 +411,12 @@ impl Repo {
             file.strip_prefix(dir.as_str())
                 .is_some_and(|rest| rest.starts_with('/'))
         })
+    }
+
+    /// Submodules that something imports from, but whose files are missing.
+    pub fn unseen(&self) -> impl Iterator<Item = &String> {
+        let dirs = self.absent.iter().map(|(dir, _)| dir);
+        dirs.filter(|dir| self.imports_from(dir))
     }
 
     /// Whether anything imports from a directory.

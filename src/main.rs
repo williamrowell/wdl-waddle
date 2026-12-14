@@ -218,7 +218,7 @@ fn run(cli: Cli) -> Result<bool> {
     };
     let disk = || -> Result<Repo> {
         let repo = Repo::from_disk(&root)?;
-        warn_skipped(&repo.skipped);
+        warn_skipped(&repo);
         Ok(repo)
     };
     let emit = |v: Value| println!("{}", serde_json::to_string_pretty(&v).expect("plain JSON"));
@@ -568,9 +568,15 @@ fn run(cli: Cli) -> Result<bool> {
     }
 }
 
-fn warn_skipped(skipped: &[(String, String)]) {
-    for (file, why) in skipped {
+fn warn_skipped(repo: &Repo) {
+    for (file, why) in &repo.skipped {
         eprintln!("{} skipped {file}: {why}", paint(WARN, "warning:"));
+    }
+    for (dir, _) in &repo.absent {
+        eprintln!(
+            "{} submodule {dir} isn't checked out; `git submodule update --init --recursive` gets it",
+            paint(WARN, "warning:")
+        );
     }
 }
 
@@ -638,17 +644,21 @@ impl Diff {
     fn not_compared(&self) -> BTreeSet<&String> {
         let (old, new) = (&self.old, &self.new);
         let absent = old.absent.iter().chain(&new.absent);
-        absent
+        let mut dirs: BTreeSet<&String> = absent
             .filter(|a| !(old.absent.contains(a) && new.absent.contains(a)))
             .map(|(dir, _)| dir)
             .filter(|dir| old.imports_from(dir) || new.imports_from(dir))
-            .collect()
+            .collect();
+        // one inside another goes without saying
+        let all = dirs.clone();
+        dirs.retain(|dir| !all.iter().any(|d| dir.starts_with(&format!("{d}/"))));
+        dirs
     }
 
     fn print_not_compared(&self) {
         for dir in self.not_compared() {
             println!(
-                "{} {dir}, a submodule at a commit this clone doesn't have",
+                "{} {dir}, a submodule this clone doesn't have at both versions",
                 paint(WARN, "not compared:")
             );
         }
@@ -906,13 +916,19 @@ fn print_broken(repo: &Repo, broken: &[Broken]) {
     }
 }
 
-/// Files that could not be read can hide calls.
+/// Files that could not be read, or are not there, can hide calls.
 fn print_incomplete(repo: &Repo) {
     if !repo.skipped.is_empty() {
         println!(
             "\n{} can't see into {}",
             paint(WARN, "incomplete:"),
             plural(repo.skipped.len(), "unreadable file")
+        );
+    }
+    for dir in repo.unseen() {
+        println!(
+            "\n{} can't see into {dir}, a submodule this clone doesn't have",
+            paint(WARN, "incomplete:")
         );
     }
 }

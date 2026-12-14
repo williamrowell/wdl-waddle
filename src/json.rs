@@ -109,7 +109,10 @@ pub fn broken(repo: &Repo, b: &Broken) -> Value {
 
 pub fn skipped(repo: &Repo) -> Value {
     let file = |(file, why): &(String, String)| json!({"file": file, "problem": why});
-    repo.skipped.iter().map(file).collect()
+    let modules = repo
+        .unseen()
+        .map(|dir| json!({"file": dir, "problem": "a submodule this clone doesn't have"}));
+    repo.skipped.iter().map(file).chain(modules).collect()
 }
 
 pub fn test(repo: &Repo, t: &Test) -> Value {

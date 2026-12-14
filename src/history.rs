@@ -157,10 +157,14 @@ impl History {
             ];
             !files.iter().flatten().any(|f| unreadable.contains(f))
         });
+        let reported = |dir: &String| {
+            let mut known = known.iter();
+            known.any(|k| dir == *k || dir.starts_with(&format!("{k}/")))
+        };
         let absent = [(&old, &new), (&new, &old)].iter().any(|(a, b)| {
             let gone = a.absent.iter().filter(|s| !b.absent.contains(s));
             gone.map(|(dir, _)| dir)
-                .any(|dir| !known.contains(dir) && (old.imports_from(dir) || new.imports_from(dir)))
+                .any(|dir| !reported(dir) && (old.imports_from(dir) || new.imports_from(dir)))
         });
         if absent || !unreadable.is_empty() {
             self.unread += 1;

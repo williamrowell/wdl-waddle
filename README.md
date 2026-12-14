@@ -182,8 +182,8 @@ Some things are out of sight:
   of the repository you are in, going by its git remotes: that means the local
   file.
 - [Submodules](#submodules) that your clone doesn't have in full.
-- Files that don't parse. `diff` refuses to compare them; `impact NAME` and
-  `why` say that the answer is incomplete.
+- Files that don't parse. `diff` refuses to compare them; `impact NAME`, `why`
+  and `containers` say that the answer is incomplete.
 
 ## Submodules
 
@@ -196,9 +196,9 @@ submodule are included when you compare with the files on disk.
 
 waddle never fetches anything. What your clone lacks is left out:
 
-- If a submodule isn't initialised, calls into it appear as steps, but nothing
-  inside them is visible. Only comparisons warn about this, so run
-  `git submodule update --init --recursive` first.
+- If a submodule isn't checked out, calls into it appear as steps, but nothing
+  inside them is visible. Commands that read the files on disk warn about it;
+  `git submodule update --init --recursive` gets the files.
 - If a pinned commit is missing, `diff`, `impact --diff` and `blame` leave out
   that submodule and say `not compared`. `git -C path/to/submodule fetch`
   usually gets the commit.

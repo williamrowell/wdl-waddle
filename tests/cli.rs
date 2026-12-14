@@ -802,6 +802,70 @@ workflow w {
 }
 
 #[test]
+fn a_submodule_that_is_not_checked_out_is_reported() {
+    let allow = "protocol.file.allow=always";
+    let add = |to: &Repo, from: &Repo, name: &str| {
+        let url = from.path().to_str().unwrap();
+        to.git(&["-c", allow, "submodule", "--quiet", "add", url, name]);
+        to.git(&["commit", "-qam", name]);
+    };
+    let lib = format!("version 1.0\n{}", task("a"));
+    let inner = Repo::new(&[("a.wdl", &lib)]);
+    inner.commit();
+    let middle = Repo::new(&[("b.wdl", &lib.replace("task a", "task b"))]);
+    middle.commit();
+    add(&middle, &inner, "deep");
+    let main = "version 1.0
+import \"lib/b.wdl\" as lib
+import \"lib/deep/a.wdl\" as deep
+workflow w {
+  input { File f }
+  call lib.b { input: x = f }
+  call deep.a { input: x = b.out }
+  output { File o = a.out }
+}
+";
+    let repo = Repo::new(&[("w.wdl", main)]);
+    repo.commit();
+    add(&repo, &middle, "lib");
+    let update = ["-c", allow, "submodule", "--quiet", "update", "--init"];
+    let warned = |args: &[&str]| {
+        let out = repo.run(args);
+        let err = String::from_utf8(out.stderr).unwrap();
+        let out = String::from_utf8(out.stdout).unwrap();
+        (
+            err.matches("isn't checked out").count(),
+            out.matches("incomplete: can't see into lib").count(),
+        )
+    };
+
+    // `submodule add` doesn't check out the one inside
+    assert_eq!(warned(&["why", "o"]), (1, 1));
+    let v = repo.json(&["why", "o"]);
+    assert_eq!(v["skipped"][0]["file"], "lib/deep");
+    repo.git(&[&update[..], &["--recursive"]].concat());
+    assert_eq!(warned(&["why", "o"]), (0, 0));
+    assert_eq!(repo.json(&["why", "o"])["skipped"], serde_json::json!([]));
+
+    // only `.git` is left, as after a failed update
+    std::fs::remove_file(repo.path().join("lib/b.wdl")).unwrap();
+    std::fs::remove_file(repo.path().join("lib/.gitmodules")).unwrap();
+    std::fs::remove_dir_all(repo.path().join("lib/deep")).unwrap();
+    for args in [&["why", "o"][..], &["containers"], &["impact", "w"]] {
+        assert_eq!(warned(args), (1, 1), "{args:?}");
+    }
+    assert_eq!(warned(&["callers", "w"]), (1, 0));
+    let v = repo.json(&["diff"]);
+    assert_eq!(v["changes"], serde_json::json!([]), "{v:#}");
+    assert_eq!(v["broken"], serde_json::json!([]));
+    assert_eq!(names(&v["notCompared"]), ["lib"]);
+
+    // a removed submodule can still be listed in .gitmodules
+    repo.git(&["rm", "-q", "--cached", "lib"]);
+    assert_eq!(warned(&["list"]), (0, 0));
+}
+
+#[test]
 fn commands_in_the_skill_work() {
     let repo = Repo::new(&[("a.wdl", KINDS)]);
     repo.commit();
