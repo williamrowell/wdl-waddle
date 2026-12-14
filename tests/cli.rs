@@ -43,9 +43,13 @@ impl Repo {
     }
 
     fn commit(&self) {
+        self.commit_as("x");
+    }
+
+    fn commit_as(&self, message: &str) {
         self.git(&["init", "-q"]);
         self.git(&["add", "-A"]);
-        self.git(&["commit", "-qm", "x"]);
+        self.git(&["commit", "-qm", message]);
     }
 
     fn run(&self, args: &[&str]) -> Output {
@@ -1003,4 +1007,103 @@ workflow w {
     repo.write("main.wdl", &removed);
     let err = String::from_utf8(repo.run(&["blame", "two"]).stderr).unwrap();
     assert!(err.contains("output `two` was removed"), "{err}");
+}
+
+#[test]
+fn blame_names_the_commits_behind_each_edit() {
+    let lib = format!("version 1.0\n{}{}", task("a"), task("b"));
+    let main = "version 1.0
+import \"lib.wdl\" as lib
+workflow w {
+  input { File f }
+  call lib.a { input: x = f }
+  call lib.b { input: x = a.out }
+  output { File one = b.out }
+}
+";
+    let repo = Repo::new(&[("lib.wdl", &lib), ("main.wdl", main)]);
+    repo.commit_as("start");
+    repo.git(&["branch", "-M", "main"]);
+    repo.git(&["tag", "start"]);
+    let commits = |revisions: &str| -> Vec<String> {
+        let v = repo.json(&["blame", "one", revisions]);
+        assert_eq!(v["unreadCommits"], 0);
+        let mut found: Vec<String> = v["outputs"][0]["causes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                let commits = c["commits"].as_array().unwrap().iter();
+                let commits: Vec<String> = commits
+                    .map(|c| match c["onlyInOld"].as_bool() {
+                        Some(true) => format!("-{}", s(&c["subject"])),
+                        Some(false) => s(&c["subject"]),
+                        None => "uncommitted".to_string(),
+                    })
+                    .collect();
+                format!("{}: {}", s(&c["name"]), commits.join(", "))
+            })
+            .collect();
+        found.sort();
+        found
+    };
+
+    // each edit gets its own commits, and others to the same task are left out
+    let a = lib.replacen("echo", "date", 1);
+    repo.write("lib.wdl", &a);
+    repo.commit_as("edit a");
+    let log = a.replacen("\"l\"", "\"m\"", 1);
+    repo.write("lib.wdl", &log);
+    repo.commit_as("edit the log of a");
+    repo.write("README.md", "docs");
+    repo.commit_as("readme");
+    let b = log.replace("echo", "printf");
+    repo.write("lib.wdl", &b);
+    repo.commit_as("edit b");
+    assert_eq!(commits("start..HEAD"), ["a: edit a", "b: edit b"]);
+    assert_eq!(commits("HEAD~1..HEAD"), ["b: edit b"]);
+
+    // uncommitted edits come first
+    repo.write("lib.wdl", &b.replace("printf", "cat"));
+    assert_eq!(commits("start"), ["a: edit a", "b: uncommitted, edit b"]);
+    let out = repo.text(&["blame", "one", "start"]);
+    assert!(out.contains("    uncommitted edits\n"), "{out}");
+    let out = repo.text(&["blame", "one"]);
+    assert!(!out.contains("uncommitted"), "{out}");
+    repo.write("lib.wdl", &b);
+
+    // a task is followed to where it was before
+    repo.git(&["mv", "lib.wdl", "tools.wdl"]);
+    repo.write("main.wdl", &main.replace("lib.wdl", "tools.wdl"));
+    repo.commit_as("move");
+    assert_eq!(
+        commits("start..HEAD"),
+        [
+            "a: move, edit the log of a, edit a",
+            "b: move, edit b",
+            "w: move, edit b, edit the log of a, edit a"
+        ]
+    );
+
+    // the old side has an edit that the new one lacks
+    repo.git(&["checkout", "-q", "-b", "side", "start"]);
+    repo.write("lib.wdl", &lib.replacen("echo", "true", 1));
+    repo.commit_as("side edit");
+    assert_eq!(commits("side..start"), ["a: -side edit"]);
+    let out = repo.text(&["blame", "one", "side..start"]);
+    assert!(
+        out.contains("side edit  (only in the old version)"),
+        "{out}"
+    );
+
+    // a version that can't be parsed leaves a gap
+    repo.write("lib.wdl", "version 1.0\ntask {");
+    repo.commit_as("break");
+    repo.write("lib.wdl", &lib.replace("echo", "true"));
+    repo.commit_as("repair");
+    let v = repo.json(&["blame", "one", "start..side"]);
+    assert_eq!(v["unreadCommits"], 2);
+    let out = repo.text(&["blame", "one", "start..side"]);
+    assert!(out.contains("incomplete: 2 commits"), "{out}");
+    assert!(out.contains("commit not found"), "{out}");
 }

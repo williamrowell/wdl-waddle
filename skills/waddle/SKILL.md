@@ -58,8 +58,9 @@ use `workflow.output`.
 
 1. `waddle blame OUTPUT REV`, where `REV` made the old result. `A..B` compares
    two versions. It lists only the edits that can reach the output, nearest
-   first, with the route each one takes.
-2. Read those edits with `git diff`. They are suspects, not proof: a list of one
+   first, with the commits that made each one and the route it takes.
+2. Read those edits with `git show COMMIT -- FILE`, or `git diff` if no commits
+   are listed. They are suspects, not proof: a list of one
    still doesn't show that the edit did it.
 3. If it lists none, look outside the WDL: the input files, the values passed to
    the workflow, and the tools behind container tags that can move.

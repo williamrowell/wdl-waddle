@@ -7,12 +7,13 @@ use anyhow::{Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::{Value, json};
 
-use waddle::blame::{self, Blame};
+use waddle::blame::{self, Blame, Cause};
 use waddle::broken::Broken;
 use waddle::containers::{self, Image};
 use waddle::coverage::{self, Test};
 use waddle::diff::{self, Change, Effect};
 use waddle::flow::{Flow, Seeds, Taint, Tracer};
+use waddle::history::{Commit, History};
 use waddle::model::{Kind, Port};
 use waddle::repo::{DefId, Repo, find_root, merge_base};
 use waddle::style::{self, BAD, GOOD, KIND, MATCH, NAME, PLACE, SECTION, WARN, paint};
@@ -434,21 +435,53 @@ fn run(cli: Cli) -> Result<bool> {
             if !cli.json {
                 diff.print_not_compared();
             }
-            let mut any = false;
+            let (old, new) = (&diff.old, &diff.new);
+            let blames: Vec<(Layout, Blame)> = found
+                .iter()
+                .map(|(workflow, output)| {
+                    let layout = Layout::new(new, *workflow);
+                    let blame = blame::blame(old, new, &diff.changes, &layout, *workflow, output);
+                    (layout, blame)
+                })
+                .collect();
+            let any = (blames.iter()).any(|(_, b)| !b.causes.is_empty() || !b.types.is_empty());
+            let history = if blames.iter().any(|(_, b)| !b.causes.is_empty()) {
+                let (from, to) = &diff.range;
+                Some(History::read(
+                    &root,
+                    from,
+                    to.as_deref(),
+                    &diff.not_compared(),
+                )?)
+            } else {
+                None
+            };
+            let commits = |cause: &Cause| match &history {
+                Some(history) => history.of(old, new, cause),
+                None => Vec::new(),
+            };
+            let unread = history.as_ref().map_or(0, |h| h.unread);
+            if unread > 0 && !cli.json {
+                println!(
+                    "{} {} can't be fully read, so commits may be missing below",
+                    paint(WARN, "incomplete:"),
+                    plural(unread, "commit")
+                );
+            }
             let mut out = Vec::new();
-            for (i, (workflow, output)) in found.iter().enumerate() {
-                let layout = Layout::new(&diff.new, *workflow);
-                let (old, new) = (&diff.old, &diff.new);
-                let blame = blame::blame(old, new, &diff.changes, &layout, *workflow, output);
-                any |= !blame.causes.is_empty() || !blame.types.is_empty();
+            for (i, ((workflow, output), (layout, blame))) in found.iter().zip(&blames).enumerate()
+            {
                 if cli.json {
-                    out.push(blame_json(&diff, &layout, *workflow, output, &blame));
+                    out.push(blame_json(
+                        &diff, layout, *workflow, output, blame, &commits,
+                    ));
                 } else {
                     if i > 0 {
                         println!();
                     }
                     print_output(new, *workflow, output);
-                    print_blame(&diff, &layout, &blame);
+                    let show = history.as_ref().is_some_and(History::worth_showing);
+                    print_blame(&diff, layout, blame, show.then_some(&commits));
                 }
             }
             if cli.json {
@@ -456,6 +489,7 @@ fn run(cli: Cli) -> Result<bool> {
                     "outputs": out,
                     "broken": diff.broken_json(),
                     "notCompared": diff.not_compared(),
+                    "unreadCommits": unread,
                 }));
             } else {
                 print_broken(&diff.new, &diff.broken);
@@ -550,6 +584,7 @@ fn load_tests(repo: &Repo) -> Vec<Test> {
 
 /// Two versions of the repo and what differs between them.
 struct Diff {
+    range: (String, Option<String>),
     old: Repo,
     new: Repo,
     changes: Vec<Change>,
@@ -558,13 +593,15 @@ struct Diff {
 
 impl Diff {
     fn new(root: &std::path::Path, revisions: &str, min: Option<Min>) -> Result<Self> {
-        let (old, new) = versions(root, revisions)?;
+        let range = range(root, revisions)?;
+        let (old, new) = versions(root, &range)?;
         let mut changes = diff::compare(&old, &new);
         if let Some(min) = min {
             diff::keep(&mut changes, min.effect());
         }
         let broken = broken::since(&old, &new);
         Ok(Diff {
+            range,
             old,
             new,
             changes,
@@ -624,20 +661,26 @@ impl Diff {
 }
 
 /// `A..B`, `A...B`, or `A` against the files on disk.
-fn versions(root: &std::path::Path, revisions: &str) -> Result<(Repo, Repo)> {
+/// The two revisions to compare; the new one is `None` for the files on disk.
+fn range(root: &std::path::Path, revisions: &str) -> Result<(String, Option<String>)> {
     let or_head = |r: &str| if r.is_empty() { "HEAD" } else { r }.to_string();
-    let (old, new) = match revisions.split_once("..") {
-        Some((a, b)) => {
-            let (a, b) = match b.strip_prefix('.') {
-                Some(b) => (merge_base(root, &or_head(a), &or_head(b))?, b),
-                None => (or_head(a), b),
-            };
-            (
-                Repo::from_git(root, &a)?,
-                Repo::from_git(root, &or_head(b))?,
-            )
-        }
-        None => (Repo::from_git(root, revisions)?, Repo::from_disk(root)?),
+    Ok(match revisions.split_once("..") {
+        Some((a, b)) => match b.strip_prefix('.') {
+            Some(b) => {
+                let b = or_head(b);
+                (merge_base(root, &or_head(a), &b)?, Some(b))
+            }
+            None => (or_head(a), Some(or_head(b))),
+        },
+        None => (revisions.to_string(), None),
+    })
+}
+
+fn versions(root: &std::path::Path, (old, new): &(String, Option<String>)) -> Result<(Repo, Repo)> {
+    let old = Repo::from_git(root, old)?;
+    let new = match new {
+        Some(new) => Repo::from_git(root, new)?,
+        None => Repo::from_disk(root)?,
     };
     // a file that cannot be read on one side would look added or removed
     if let Some((file, why)) = old.skipped.iter().chain(&new.skipped).next() {
@@ -1006,7 +1049,35 @@ fn print_output(repo: &Repo, workflow: DefId, output: &str) {
     );
 }
 
-fn print_blame(diff: &Diff, layout: &Layout, blame: &Blame) {
+/// The commits behind a cause; `None` stands for uncommitted edits.
+type Commits<'a> = dyn Fn(&Cause) -> Vec<Option<&'a Commit>> + 'a;
+
+fn print_commits(commits: &[Option<&Commit>]) {
+    if commits.is_empty() {
+        println!("  {}", paint(WARN, "commit not found; it may be a merge"));
+        return;
+    }
+    println!("  changed in");
+    for commit in commits {
+        let Some(c) = commit else {
+            println!("    uncommitted edits");
+            continue;
+        };
+        let note = if c.only_old {
+            paint(WARN, "  (only in the old version)")
+        } else {
+            String::new()
+        };
+        println!(
+            "    {}  {}  {}{note}",
+            paint(MATCH, &c.short),
+            paint(PLACE, &c.date),
+            c.subject
+        );
+    }
+}
+
+fn print_blame(diff: &Diff, layout: &Layout, blame: &Blame, commits: Option<&Commits>) {
     if blame.causes.is_empty() {
         println!("  no traced change can affect it");
     } else {
@@ -1032,6 +1103,9 @@ fn print_blame(diff: &Diff, layout: &Layout, blame: &Blame) {
             };
             println!("  {}{names}", paint(SECTION, section));
         }
+        if let Some(commits) = commits {
+            print_commits(&commits(cause));
+        }
         if path_steps(layout, &cause.path).is_empty() {
             println!("  reaches it directly");
         } else {
@@ -1049,7 +1123,14 @@ fn print_blame(diff: &Diff, layout: &Layout, blame: &Blame) {
     }
 }
 
-fn blame_json(diff: &Diff, layout: &Layout, workflow: DefId, output: &str, blame: &Blame) -> Value {
+fn blame_json(
+    diff: &Diff,
+    layout: &Layout,
+    workflow: DefId,
+    output: &str,
+    blame: &Blame,
+    commits: &Commits,
+) -> Value {
     let causes: Vec<Value> = blame
         .causes
         .iter()
@@ -1059,6 +1140,13 @@ fn blame_json(diff: &Diff, layout: &Layout, workflow: DefId, output: &str, blame
             v["parts"] = parts
                 .map(|(section, names)| json!({"section": section, "names": names}))
                 .collect();
+            let commits = commits(cause).into_iter().map(|c| match c {
+                Some(c) => json!({
+                    "commit": c.hash, "date": c.date, "subject": c.subject, "onlyInOld": c.only_old,
+                }),
+                None => json!({"commit": null}),
+            });
+            v["commits"] = commits.collect();
             v["path"] = path_json(&diff.new, layout, &cause.path);
             v
         })

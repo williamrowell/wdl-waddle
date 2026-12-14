@@ -2,8 +2,9 @@
 //! calls and type names resolved across imports.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
 
@@ -79,7 +80,7 @@ pub fn find_root(dir: &Path) -> Result<PathBuf> {
         .unwrap_or(dir))
 }
 
-fn git(dir: &Path, args: &[&str]) -> Result<String> {
+pub(crate) fn git(dir: &Path, args: &[&str]) -> Result<String> {
     let out = Command::new("git")
         .arg("-C")
         .arg(dir)
@@ -101,6 +102,7 @@ fn read_tree(
     files: &mut Vec<(String, String)>,
     absent: &mut Vec<(String, String)>,
 ) -> Result<()> {
+    let mut blobs = Vec::new();
     let listing = git(root, &["ls-tree", "-r", "-z", "--full-tree", commit])?;
     for entry in listing.split('\0') {
         let Some((about, name)) = entry.split_once('\t') else {
@@ -125,10 +127,48 @@ fn read_tree(
                 absent.push((full, commit.to_string()));
             }
         } else if name.ends_with(".wdl") {
-            files.push((full, git(root, &["show", &format!("{commit}:{name}")])?));
+            let blob = about.rsplit(' ').next().unwrap_or_default();
+            blobs.push((full, blob.to_string()));
         }
     }
+    let sources = read_blobs(root, blobs.iter().map(|(_, blob)| blob.as_str()))?;
+    files.extend(blobs.into_iter().map(|(name, _)| name).zip(sources));
     Ok(())
+}
+
+/// The contents of git objects, read by one process.
+fn read_blobs<'a>(root: &Path, blobs: impl Iterator<Item = &'a str>) -> Result<Vec<String>> {
+    let wanted: String = blobs.map(|b| format!("{b}\n")).collect();
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .context("could not run git")?;
+    let mut stdin = child.stdin.take().expect("stdin is piped");
+    let count = wanted.lines().count();
+    // git stops reading names while nobody reads its output
+    let writer = std::thread::spawn(move || stdin.write_all(wanted.as_bytes()));
+    let mut out = BufReader::new(child.stdout.take().expect("stdout is piped"));
+    let mut sources = Vec::with_capacity(count);
+    for _ in 0..count {
+        let mut header = String::new();
+        out.read_line(&mut header)?;
+        // `<object> blob <size>`, the content, and a newline
+        let size = header.trim_end().rsplit(' ').next().map(str::parse);
+        let Some(Ok(size)) = size else {
+            bail!("git: could not read object: {}", header.trim_end());
+        };
+        let mut content = vec![0; size];
+        out.read_exact(&mut content)?;
+        out.read_exact(&mut [0])?;
+        sources.push(String::from_utf8_lossy(&content).into_owned());
+    }
+    writer.join().expect("the writer does not panic")?;
+    child.wait()?;
+    Ok(sources)
 }
 
 /// The last commit two branches share; an empty name means `HEAD`.

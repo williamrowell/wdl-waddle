@@ -45,7 +45,7 @@ Run these anywhere in a git repository.
 | `waddle impact NAME` | Downstream steps, affected final outputs, and the tests that cover it |
 | `waddle impact --diff [REVISIONS]` | The same, for everything that changed. `--summary` leaves out the steps |
 | `waddle why OUTPUT` | The steps and workflow inputs a final output depends on. `--from NAME` shows the shortest way there from one task |
-| `waddle blame OUTPUT [REVISIONS]` | The edits that can have changed a final output, and how each one reaches it |
+| `waddle blame OUTPUT [REVISIONS]` | The edits that can have changed a final output, the commits that made them, and how each one reaches it |
 | `waddle containers [REGEX]` | Every image and the tasks that run in it. `REGEX` picks images, version comments or tasks |
 | `waddle tests` | Which tasks and workflows have `sprocket test` definitions. `--missing` lists those without |
 | `waddle graph` | All definitions, calls, type uses, data flow and tests, as JSON |
@@ -99,12 +99,17 @@ output variants  in workflow germline  main.wdl:21
 
 modified task call_variants  tasks/variants.wdl:3
   runtime: docker
+  changed in
+    4e1f0c2  2026-03-09  Update DeepVariant to 1.9
   reaches it through
     call_variants
     annotate  (via vcf)
 
 modified workflow germline  main.wdl:6
   body: align
+  changed in
+    b07d95a  2026-03-11  Pass read groups to the aligner
+    91c3e6f  2026-03-04  Align with minimap2
   reaches it through
     align
     mark_duplicates  (via bam)
@@ -115,6 +120,12 @@ modified workflow germline  main.wdl:6
 `blame` leaves out edits that can't reach the output, and shows only the parts
 of each definition that can. It narrows down the suspects; it can't tell which
 one did it. Data, inputs and tools outside the WDL can change an output too.
+
+`changed in` lists every commit in the range that touched those parts, newest
+first, and is left out when all the edits have one source. Tasks are followed
+through moves and renames. Merge commits are skipped, so an edit made while
+resolving a conflict isn't listed. If `A..B` have diverged,
+commits that only `A` has are marked `only in the old version`.
 
 ### Broken calls
 
