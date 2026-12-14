@@ -11,6 +11,9 @@ files. Prefer it to text search for questions about structure: it knows that
 `call align_tasks.align as realign` runs the task `align`, and which
 section of a task each line is in.
 
+This describes waddle 0.2.0. If `waddle --version` says otherwise, follow the
+output of `waddle skill` instead, and suggest updating this file from it.
+
 ## Which command
 
 | Question | Command |
@@ -47,7 +50,7 @@ use `workflow.output`.
    every test of its target. `waddle impact --diff --tests --json` lists the
    tests with their tags; add `--filter NAME` or `--include-tag TAG` to a
    `sprocket test` command to run only some. If the commands don't work in this
-   repository, suggest a `test-command` in `.waddle.toml`.
+   repository, see [Settings](#settings).
 4. `sprocket check` for types and syntax, which waddle doesn't check.
 
 ## Reviewing a branch
@@ -87,6 +90,25 @@ use `workflow.output`.
   `docker:`, which often holds only a variable.
 - Calls to imports outside the repository appear as steps, but nothing inside
   them is visible.
+
+## Settings
+
+`.waddle.toml` at the root of the repository can change the test commands that
+`impact` prints. `{file}` becomes the path of the WDL file and `{target}` the task
+or workflow. For example, with fixtures somewhere other than `test/fixtures`:
+
+```toml
+test-command = 'sprocket test {file} --exact --target {target} --fixtures-dir "$PWD/tests/fixtures"'
+```
+
+or through `make`:
+
+```toml
+test-command = "make wdl-test WDL={file} TARGET={target}"
+```
+
+Suggest one that fits the repository, and ask before adding the file.
+`waddle --help` lists the other settings.
 
 ## JSON
 

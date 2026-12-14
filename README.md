@@ -235,7 +235,8 @@ Put a `.waddle.toml` at the root of a repository to change these. The values
 shown are the defaults.
 
 ```toml
-# what `impact` prints to run the tests of one target, from the root
+# what `impact` prints to run the tests of one target, from the root.
+# {file} is the path of the WDL file, {target} the task or workflow
 test-command = "sprocket test {file} --exact --target {target}"
 
 # how much of two definitions must be the same, from 0 to 1, for one to be the
@@ -266,6 +267,9 @@ mkdir -p ~/.claude/skills/waddle
 waddle skill > ~/.claude/skills/waddle/SKILL.md
 ```
 
+Run the second line again after updating waddle. The skill names the version it
+describes, so an agent can tell when it is out of date.
+
 ## Graph JSON
 
 `dataFlow` has one entry per workflow. Its `edges` join `nodes` by `id`, and
@@ -279,6 +283,9 @@ each has a `kind`:
 A call whose `to` is `null` goes to a definition waddle can't see.
 
 ## Development
+
+Raise the version in `Cargo.toml` and in the skill with every push that changes
+what waddle does or prints.
 
 ```sh
 cargo test

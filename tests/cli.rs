@@ -973,12 +973,30 @@ workflow w {
 }
 
 #[test]
+fn the_help_shows_the_default_settings() {
+    let repo = Repo::new(&[
+        ("a.wdl", &format!("version 1.0\n{}", task("a"))),
+        ("a.yaml", "a:\n  - name: smoke\n"),
+    ]);
+    let before = repo.text(&["impact", "a", "--tests"]);
+    for args in [&["--help"][..], &["impact", "--help"]] {
+        let help = repo.text(args);
+        let (_, settings) = help.split_once("their defaults:").expect("settings");
+        assert_eq!(settings.matches(" = ").count(), 3);
+        repo.write(".waddle.toml", settings);
+        assert_eq!(repo.text(&["impact", "a", "--tests"]), before);
+    }
+}
+
+#[test]
 fn commands_in_the_skill_work() {
     let repo = Repo::new(&[("a.wdl", KINDS)]);
     repo.commit();
     repo.git(&["branch", "-M", "main"]);
     let skill = repo.text(&["skill"]);
     assert!(skill.starts_with("---\nname: waddle\ndescription: "));
+    let version = concat!("This describes waddle ", env!("CARGO_PKG_VERSION"), ". ");
+    assert!(skill.contains(version), "the skill is for another version");
     let mut commands: Vec<&str> = skill
         .split('`')
         .chain(skill.lines())

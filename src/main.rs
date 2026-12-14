@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use waddle::blame::{self, Blame, Cause};
 use waddle::broken::Broken;
-use waddle::config::Config;
+use waddle::config::{self, Config};
 use waddle::containers::{self, Image};
 use waddle::coverage::{self, Test};
 use waddle::diff::{self, Change, Effect};
@@ -23,7 +23,7 @@ use waddle::{broken, json, search};
 
 /// Find, search, diff and trace the impact of changes in WDL workflows.
 #[derive(Parser)]
-#[command(version)]
+#[command(version, after_long_help = config::HELP)]
 struct Cli {
     /// Directory to look in [default: the git repository around the current one]
     #[arg(short = 'C', long, global = true, value_name = "DIR")]
@@ -98,6 +98,7 @@ enum Command {
         min: Option<Min>,
     },
     /// Trace a change to downstream steps, final outputs and tests
+    #[command(after_long_help = config::HELP)]
     Impact {
         /// A task or workflow name, or `file.wdl:name`
         #[arg(required_unless_present = "diff", conflicts_with = "diff")]

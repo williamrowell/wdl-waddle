@@ -8,6 +8,21 @@ use serde::Deserialize;
 
 const FILE: &str = ".waddle.toml";
 
+/// For `--help`. The values are the defaults.
+pub const HELP: &str = "\
+Settings:
+  A `.waddle.toml` at the root of the repository can set these, shown with
+  their defaults:
+
+    # what `impact` prints to run the tests of one target, from the root.
+    # {file} is the path of the WDL file, {target} the task or workflow
+    test-command = \"sprocket test {file} --exact --target {target}\"
+
+    # how much of two definitions must be the same, from 0 to 1, for one to be
+    # the other renamed, or moved to another file under the same name
+    rename-similarity = 0.7
+    move-similarity = 0.5";
+
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Config {
