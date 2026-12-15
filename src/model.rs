@@ -2,7 +2,7 @@
 //! their sections, and for each workflow the statements and the names each
 //! one reads.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{Result, bail};
 use serde::Serialize;
@@ -135,6 +135,20 @@ pub struct Def {
     pub containers: Vec<(Expr, usize)>,
     /// Tasks only: its command can see the resources it was given.
     pub reads_resources: bool,
+    /// Inputs and variables set to a map literal and only ever looked up by
+    /// key: their type and entries.
+    pub lookups: HashMap<String, Lookup>,
+}
+
+/// A map that is only looked up by key, so that adding entries to it cannot
+/// change a run that worked before.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Lookup {
+    pub ty: String,
+    /// Keys and values without whitespace or comments.
+    pub entries: BTreeMap<String, String>,
+    /// Each key as written.
+    pub written: HashMap<String, String>,
 }
 
 #[derive(Clone, Debug)]
@@ -248,6 +262,65 @@ fn range(r: impl Into<std::ops::Range<usize>>) -> (usize, usize) {
 fn tokens(node: &SyntaxNode) -> impl Iterator<Item = wdl_ast::SyntaxToken> {
     node.descendants_with_tokens()
         .filter_map(|e| e.into_token())
+}
+
+/// The declarations in a task or workflow that are set to a map literal and
+/// used only as `name[key]`. A map that is an output, passed whole to a call,
+/// or given to a function such as `keys` could show its new entries.
+fn lookups(def: &SyntaxNode) -> HashMap<String, Lookup> {
+    let mut found: HashMap<String, Option<Lookup>> = HashMap::new();
+    for decl in def.descendants().filter_map(v1::BoundDecl::cast) {
+        let output = decl
+            .inner()
+            .ancestors()
+            .any(|a| a.kind() == SyntaxKind::OutputSectionNode);
+        let entries = match decl.expr() {
+            Expr::Literal(v1::LiteralExpr::Map(map)) if !output => {
+                let mut written = HashMap::new();
+                let pairs: Vec<(String, String)> = map
+                    .items()
+                    .map(|i| {
+                        let (k, v) = i.key_value();
+                        let key = normalized(k.inner());
+                        written
+                            .insert(key.clone(), k.inner().text().to_string().trim().to_string());
+                        (key, normalized(v.inner()))
+                    })
+                    .collect();
+                let entries: BTreeMap<String, String> = pairs.iter().cloned().collect();
+                (entries.len() == pairs.len()).then(|| Lookup {
+                    ty: normalized(decl.ty().inner()),
+                    entries,
+                    written,
+                })
+            }
+            _ => None,
+        };
+        // a name declared twice, as in both clauses of an `if`, is left out
+        let name = decl.name().text().to_string();
+        let twice = found.contains_key(&name);
+        found.insert(name, entries.filter(|_| !twice));
+    }
+    for name in def.descendants().filter_map(v1::NameRefExpr::cast) {
+        let looked_up = name
+            .inner()
+            .parent()
+            .and_then(v1::IndexExpr::cast)
+            .is_some_and(|i| i.operands().0.inner() == name.inner());
+        if !looked_up {
+            found.insert(name.name().text().to_string(), None);
+        }
+    }
+    for input in def.descendants().filter_map(v1::CallInputItem::cast) {
+        if input.expr().is_none() {
+            found.insert(input.name().text().to_string(), None);
+        }
+    }
+    // undeclared names were added as None above
+    found
+        .into_iter()
+        .filter_map(|(n, l)| Some((n, l?)))
+        .collect()
 }
 
 /// The text of `node` with whitespace and comments dropped, so that two
@@ -398,6 +471,7 @@ impl Cx<'_> {
             types,
             nodes: Vec::new(),
             resource_only: HashSet::new(),
+            lookups: lookups(node),
             values: HashMap::new(),
             containers: Vec::new(),
             reads_resources: false,

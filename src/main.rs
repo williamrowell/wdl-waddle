@@ -179,8 +179,8 @@ impl Min {
         match self {
             Min::Docs => Effect::Docs,
             Min::Resources => Effect::Resources,
-            // a changed struct or enum might change results
-            Min::Results => Effect::Type,
+            // new map entries and a changed struct or enum might change results
+            Min::Results => Effect::Additions,
         }
     }
 }
@@ -895,6 +895,10 @@ fn describe(old: &Repo, new: &Repo, c: &Change) -> String {
             out += &format!(": {}", some(&names, 8));
         }
     }
+    let keys = diff::added_keys(old, new, c);
+    if !keys.is_empty() {
+        out += &format!("\n  {}: {}", paint(SECTION, "new keys"), some(&keys, 8));
+    }
     if !c.parts.is_empty() || c.status == diff::Status::Modified {
         out += &format!(
             "\n  => {}",
@@ -1304,7 +1308,7 @@ impl<'a> Impact<'a> {
             .iter()
             .flat_map(|d| &d.changes)
             .flat_map(|c| match (c.effect, c.new) {
-                (Effect::Resources, Some(n)) => vec![n],
+                (Effect::Resources | Effect::Additions, Some(n)) => vec![n],
                 (Effect::Type, Some(n)) => repo.type_users(n),
                 _ => Vec::new(),
             });
@@ -1367,8 +1371,15 @@ impl<'a> Impact<'a> {
             if self.sources.is_empty() {
                 let untraced = diff.changes.iter().any(|c| c.effect == Effect::Type);
                 let removed = diff.changes.iter().any(|c| c.new.is_none());
+                let added = diff.changes.iter().any(|c| c.effect == Effect::Additions);
                 if !untraced && !removed && diff.broken.is_empty() {
-                    println!("\nnothing here should change the results of a step");
+                    if added {
+                        println!(
+                            "\nnothing here should change the results of a run that worked before"
+                        );
+                    } else {
+                        println!("\nnothing here should change the results of a step");
+                    }
                 }
                 self.print_tests(all);
                 return;

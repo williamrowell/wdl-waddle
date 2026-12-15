@@ -36,6 +36,6 @@ pub fn effect(effect: Effect) -> Style {
     match effect {
         Effect::Results => BAD,
         Effect::Type => WARN,
-        Effect::Formatting | Effect::Docs | Effect::Resources => GOOD,
+        Effect::Formatting | Effect::Docs | Effect::Resources | Effect::Additions => GOOD,
     }
 }

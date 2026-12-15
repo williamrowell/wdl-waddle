@@ -222,6 +222,95 @@ task t {
 }
 
 #[test]
+fn diff_sees_entries_added_to_a_map_that_is_only_looked_up() {
+    let base = "version 1.2
+task t {
+  input {
+    String k
+    Map[String, String] sizes = { \"a\": \"1\" }
+  }
+  command <<< echo ~{sizes[k]} >>>
+  output { String o = read_string(stdout()) }
+}
+task u {
+  input { Map[String, String] images = {} }
+  command <<< echo >>>
+  output { String o = \"\" }
+}
+workflow w {
+  input { String ref }
+  Map[String, String] images = {
+    \"a\": \"img:1\",  # first
+    \"b\": \"img:2\"
+  }
+  call t { input: k = images[ref] }
+  #CALL
+  output { String o = t.o  #OUT
+  }
+}\n";
+    let added = "    \"b\": \"img:2\",\n    \"c\": \"img:3\"";
+    let cases = [
+        (vec![("    \"b\": \"img:2\"", added)], "additions"),
+        (
+            vec![(
+                "    \"b\": \"img:2\"",
+                "    \"b\": \"img:9\",\n    \"c\": \"img:3\"",
+            )],
+            "results",
+        ),
+        (
+            vec![
+                ("    \"a\": \"img:1\",  # first\n", ""),
+                ("    \"b\": \"img:2\"", added),
+            ],
+            "results",
+        ),
+        (
+            vec![("\": \"1\" }", "\": \"1\", \"b\": \"2\" }")],
+            "additions",
+        ),
+    ];
+    for (edits, effect) in cases {
+        let repo = Repo::new(&[("w.wdl", base)]);
+        repo.commit();
+        let mut text = base.to_string();
+        for (from, to) in edits {
+            assert!(text.contains(from), "{from}");
+            text = text.replacen(from, to, 1);
+        }
+        repo.write("w.wdl", &text);
+        assert_eq!(repo.change().0, effect, "{text}");
+    }
+
+    // a map used whole could show its new entries
+    for (mark, use_) in [
+        ("#CALL", "Array[String] names = keys(images)"),
+        ("#CALL", "call u { input: images = images }"),
+        (
+            "#CALL",
+            "call u { input: images }",
+        ),
+        ("#OUT", "\n    Map[String, String] all = images"),
+    ] {
+        let used = base.replacen(mark, use_, 1);
+        let repo = Repo::new(&[("w.wdl", &used)]);
+        repo.commit();
+        repo.write("w.wdl", &used.replacen("    \"b\": \"img:2\"", added, 1));
+        assert_eq!(repo.change().0, "results", "{use_}");
+    }
+
+    let repo = Repo::new(&[("w.wdl", base)]);
+    repo.commit();
+    repo.write("w.wdl", &base.replacen("    \"b\": \"img:2\"", added, 1));
+    let out = repo.text(&["impact", "--diff"]);
+    assert!(out.contains("  new keys: \"c\"\n"), "{out}");
+    assert!(out.contains("results of a run that worked before"), "{out}");
+    let v = repo.json(&["impact", "--diff"]);
+    assert_eq!(v["entryPoints"], serde_json::json!([]));
+    assert_eq!(v["changes"][0]["newKeys"], serde_json::json!(["\"c\""]));
+}
+
+#[test]
 fn diff_impact_starts_from_what_was_edited() {
     let wdl = format!(
         "version 1.2\n{}{}workflow w {{

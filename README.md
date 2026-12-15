@@ -75,6 +75,7 @@ can affect the output. Errors exit with 2.
 |---|---|
 | can change results | commands, outputs, workflow steps, the container, GPU and other accelerator settings, and any input or variable not listed below |
 | type definition | a struct or enum |
+| only adds map entries | a map literal that gained keys, where the others kept their values and the map is only used as `map[key]` |
 | resources only | memory, CPU, disk, retries and other `runtime`, `requirements` and `hints` entries, and the inputs and variables that only feed them |
 | documentation only | `meta`, `parameter_meta` |
 | formatting or comments only | whitespace and WDL comments |
@@ -89,6 +90,11 @@ are listed but not followed:
   resources it was given, through `~{task.cpu}`, `nproc` or `cpu_count`, the
   change can affect results.
 - For a struct or enum, waddle names the tasks and workflows that use it.
+- New entries in a map that is only looked up by key, such as a container per
+  reference, can't change a run that worked before: that run looked up a key
+  that was already there. waddle names the new keys and lists the tests, which
+  may use one. A map that is an output, passed whole to a call, or given to a
+  function such as `keys()` is traced like any other change.
 
 ### Renamed tasks
 

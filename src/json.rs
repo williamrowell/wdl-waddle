@@ -90,6 +90,10 @@ pub fn change(old: &Repo, new: &Repo, c: &Change) -> Value {
     if let Some(similarity) = c.similarity {
         v["similarity"] = json!((similarity * 100.0).round() / 100.0);
     }
+    let keys = crate::diff::added_keys(old, new, c);
+    if !keys.is_empty() {
+        v["newKeys"] = json!(keys);
+    }
     v["parts"] = c
         .parts
         .iter()

@@ -82,6 +82,9 @@ use `workflow.output`.
   downloads it.
 - "Resources only" (memory, disk, retries) is not traced downstream, but too
   little memory can still make the task fail.
+- "Only adds map entries" means existing runs are unchanged; runs that use a
+  new key take paths that weren't possible before. waddle doesn't read input
+  JSON files, so it can't tell which keys a given run uses.
 - Images from `waddle containers` assume workflow inputs at their defaults. One
   with `~{...}` in it is only known at run time. Prefer this to searching for
   `docker:`, which often holds only a variable.

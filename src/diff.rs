@@ -22,6 +22,9 @@ pub enum Effect {
     /// `hints` other than the container and accelerators, and whatever feeds
     /// nothing else.
     Resources,
+    /// Only adds entries to a map that is only looked up by key: a run that
+    /// worked before gets the same results. Reported, not traced.
+    Additions,
     /// A struct or enum: reported, not traced.
     Type,
     Results,
@@ -33,6 +36,7 @@ impl Effect {
             Effect::Formatting => "formatting or comments only",
             Effect::Docs => "documentation only",
             Effect::Resources => "resources only: can affect whether it finishes",
+            Effect::Additions => "only adds map entries: runs that worked before are unchanged",
             Effect::Type => "type definition",
             Effect::Results => "can change results",
         }
@@ -377,6 +381,7 @@ fn entry_effect(old: (&Repo, DefId), new: (&Repo, DefId), section: &str, name: &
         "runtime" | "requirements" | "hints" => {
             sets_resources(name) && !defs.iter().any(|d| d.reads_resources)
         }
+        "input" | "variables" if adds_entries(old, new, name) => return Effect::Additions,
         "input" | "variables" => value_sets_resources(old, new, name),
         _ => false,
     };
@@ -385,6 +390,40 @@ fn entry_effect(old: (&Repo, DefId), new: (&Repo, DefId), section: &str, name: &
     } else {
         Effect::Results
     }
+}
+
+/// The keys added to maps that are only looked up by key, as written.
+pub fn added_keys(old: &Repo, new: &Repo, change: &Change) -> Vec<String> {
+    let (Some(o), Some(n)) = (change.old, change.new) else {
+        return Vec::new();
+    };
+    let mut keys = Vec::new();
+    for p in &change.parts {
+        for (name, _) in p.entries.iter().filter(|(_, e)| *e == Effect::Additions) {
+            let [a, b] = [(old, o), (new, n)].map(|(r, id)| r.defs[id].lookups.get(name));
+            if let (Some(a), Some(b)) = (a, b) {
+                for k in b.entries.keys().filter(|k| !a.entries.contains_key(*k)) {
+                    let k = b.written.get(k).unwrap_or(k);
+                    if !keys.contains(k) {
+                        keys.push(k.clone());
+                    }
+                }
+            }
+        }
+    }
+    keys
+}
+
+/// Whether an input or variable is a map that is only looked up by key, in
+/// both versions, and only gained entries.
+fn adds_entries(old: (&Repo, DefId), new: (&Repo, DefId), name: &str) -> bool {
+    let [a, b] = [old, new].map(|(repo, id)| repo.defs[id].lookups.get(name));
+    let (Some(a), Some(b)) = (a, b) else {
+        return false;
+    };
+    a.ty == b.ty
+        && b.entries.len() > a.entries.len()
+        && a.entries.iter().all(|(k, v)| b.entries.get(k) == Some(v))
 }
 
 /// Whether an input or variable only sets resources, in each version that
@@ -401,6 +440,13 @@ fn value_sets_resources(old: (&Repo, DefId), new: (&Repo, DefId), name: &str) ->
 }
 
 fn node_effect(old: (&Repo, DefId), new: (&Repo, DefId), node: &ChangedNode) -> Effect {
+    if let (Edit::Whole, Some(i)) = (&node.edit, node.node) {
+        let n = &new.0.defs[new.1].nodes[i];
+        let value = matches!(n.kind, NodeKind::Input | NodeKind::Variable);
+        if value && adds_entries(old, new, &n.name) {
+            return Effect::Additions;
+        }
+    }
     let resources = match (&node.edit, node.node, &node.body_name) {
         (Edit::Args(names), Some(i), _) => {
             let callee = new.0.callee(new.1, i);
