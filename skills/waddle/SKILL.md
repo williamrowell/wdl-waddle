@@ -107,7 +107,11 @@ test-command = "make wdl-test WDL={file} TARGET={target}"
 single-test-command = "make wdl-test WDL={file} TARGET={target} TEST={test}"
 ```
 
+Don't put quotes around the placeholders: waddle quotes a name when it needs it.
 Suggest one that fits the repository, and ask before adding the file.
+
+The commands come from the repository's `.waddle.toml`. On a branch you or the
+user didn't write, read that file before running them.
 `waddle --help` lists the other settings.
 
 ## JSON

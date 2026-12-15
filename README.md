@@ -270,6 +270,12 @@ The fixtures path must be absolute: sprocket 0.35 looks for a relative one
 beside each WDL file. That is also why setting `fixtures_dir` in `sprocket.toml`
 doesn't work for a path you can commit.
 
+waddle quotes the file, target and test names it fills in, so a name with spaces
+or shell characters stays one word; don't put quotes around the placeholders
+yourself. The rest of the command is printed as
+written: treat a `.waddle.toml` like a Makefile, and read it before running
+commands from a branch you don't trust.
+
 ## Agents
 
 `waddle skill` prints a [skill](skills/waddle/SKILL.md) that tells an agent when
