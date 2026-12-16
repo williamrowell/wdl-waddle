@@ -29,6 +29,10 @@ section of a task each line is in.
 | Which tests should I run? | `waddle impact --diff --tests` |
 | What has no tests? | `waddle tests --missing` |
 
+Where a shared library has many tasks that this repository doesn't use,
+`--called` leaves them out of `list`, `diff`, `impact --diff`, `containers` and
+`tests`. Don't use it when working on the library itself.
+
 If a name is defined in more than one file, use `file.wdl:name`. For outputs,
 use `workflow.output`.
 
@@ -44,8 +48,11 @@ use `workflow.output`.
 3. `waddle impact --diff --tests` prints the relevant `sprocket test` commands,
    and nothing if there are none. Look at them before running them: they run
    the workflow's tasks, which can be slow and need containers. Each one runs
-   every test of its target. To run only some, pick tests by name or tag from
-   `waddle impact --diff --tests --json` and run the `command` of each. If it is
+   every test of its target, even those that skip the change. To run only some,
+   pick tests from `waddle impact --diff --tests --json` and run the `command`
+   of each: `reaches` is `no` if the test's inputs keep it from the change,
+   `maybe` if that depends on what a task computes, and `because` gives the
+   conditions. For a `maybe`, read the condition and the test. If it is
    the same as `targetCommand`, it runs the whole target. If the commands don't
    work in this repository, see [Settings](#settings).
 4. `sprocket check` for types and syntax, which waddle doesn't check.
@@ -114,7 +121,8 @@ Don't put quotes around the placeholders: waddle quotes a name when it needs it.
 Suggest one that fits the repository, and ask before adding the file.
 
 The commands come from the repository's `.waddle.toml`. On a branch you or the
-user didn't write, read that file before running them.
+user didn't write, read that file before running them. Tests in a submodule
+run inside it and use the `.waddle.toml` there.
 `waddle --help` lists the other settings.
 
 ## JSON

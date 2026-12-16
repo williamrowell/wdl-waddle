@@ -91,12 +91,41 @@ pub enum NodeKind {
     Output,
 }
 
+/// An `if` or `scatter` around a statement.
+#[derive(Clone, Debug)]
+pub struct Guard {
+    pub test: Test,
+    pub expr: Expr,
+    pub line: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Test {
+    /// The statement runs if the condition is this. It is `false` for the
+    /// earlier clauses when the statement is in an `else`.
+    If(bool),
+    /// Runs once for each item, under this name.
+    Scatter(String),
+}
+
+impl Guard {
+    /// Whether two statements of one workflow are in the same clause or loop.
+    pub fn same(&self, other: &Guard) -> bool {
+        let at = |g: &Guard| g.expr.inner().text_range();
+        self.test == other.test && at(self) == at(other)
+    }
+}
+
 /// A named statement in a workflow.
 #[derive(Clone, Debug)]
 pub struct Node {
     pub name: String,
     pub kind: NodeKind,
     pub line: usize,
+    /// Empty for steps and `scatter`s.
+    pub ty: String,
+    /// What it is inside of, outermost first.
+    pub guards: Vec<Guard>,
     /// What its value is, or what a `scatter` goes through.
     pub expr: Option<Expr>,
     /// It is in an `if`, so it may have no value.
@@ -333,6 +362,13 @@ fn normalized(node: &SyntaxNode) -> String {
     parts.join(" ")
 }
 
+/// A type as it is usually written: `Map[String, File]?`.
+fn type_text(decl: &Decl) -> String {
+    normalized(decl.ty().inner())
+        .replace(' ', "")
+        .replace(',', ", ")
+}
+
 fn read_import(file: &str, import: &v1::ImportStatement) -> Import {
     let (source, path) = match import.source() {
         v1::ImportSource::Uri(uri) => {
@@ -416,6 +452,7 @@ struct Place {
     scatters: Vec<(String, usize)>,
     headers: Vec<SyntaxNode>,
     header_text: String,
+    guards: Vec<Guard>,
     /// One of them is an `if`.
     conditional: bool,
 }
@@ -494,9 +531,7 @@ impl Cx<'_> {
     }
 
     fn port(&self, decl: &Decl) -> Port {
-        let ty = normalized(decl.ty().inner())
-            .replace(' ', "")
-            .replace(',', ", ");
+        let ty = type_text(decl);
         Port {
             name: decl.name().text().to_string(),
             line: self.line(decl.inner()),
@@ -668,6 +703,7 @@ impl Cx<'_> {
             .unwrap_or_default();
         let mut raw = self.raw(decl.name().text(), kind, decl.inner(), refs, place);
         raw.node.expr = decl.expr();
+        raw.node.ty = type_text(decl);
         raw
     }
 
@@ -684,6 +720,8 @@ impl Cx<'_> {
                 name: name.to_string(),
                 kind,
                 line: self.line(node),
+                ty: String::new(),
+                guards: place.guards.clone(),
                 expr: None,
                 conditional: place.conditional,
                 refs: Vec::new(),
@@ -723,6 +761,11 @@ impl Cx<'_> {
                 let mut inner = place.clone();
                 inner.headers.push(expr.inner().clone());
                 inner.header_text += &format!("scatter({name} in {}) ", normalized(expr.inner()));
+                inner.guards.push(Guard {
+                    test: Test::Scatter(name.clone()),
+                    expr: expr.clone(),
+                    line: self.line(s.inner()),
+                });
                 inner.scatters.push((name, out.len()));
                 out.push(node);
                 for s in s.statements() {
@@ -735,6 +778,21 @@ impl Cx<'_> {
                 inner.conditional = true;
                 for clause in c.clauses() {
                     let ConditionalClause { header, body } = self.clause(&clause);
+                    // the one before it, if any
+                    if let Some(Guard { test, .. }) = inner
+                        .guards
+                        .get_mut(place.guards.len()..)
+                        .and_then(|g| g.last_mut())
+                    {
+                        *test = Test::If(false);
+                    }
+                    if let Some(expr) = clause.expr() {
+                        inner.guards.push(Guard {
+                            test: Test::If(true),
+                            line: self.line(expr.inner()),
+                            expr,
+                        });
+                    }
                     if let Some(header) = header {
                         inner.header_text += &format!("if({}) ", normalized(&header));
                         inner.headers.push(header);

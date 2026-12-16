@@ -394,6 +394,12 @@ impl Repo {
         self.callee.get(&(caller, node)).copied()
     }
 
+    /// Whether something in the repo calls it. Always so for a workflow, which
+    /// can be run by itself, and for a type.
+    pub fn called(&self, id: DefId) -> bool {
+        self.defs[id].kind != Kind::Task || self.calls.iter().any(|c| c.to == Some(id))
+    }
+
     fn resolve_call(&self, file: &str, target: &[String]) -> Option<DefId> {
         let (name, namespaces) = target.split_last()?;
         let mut file = file;
@@ -455,7 +461,12 @@ impl Repo {
 
     /// Whether `name` is a struct or enum in `file`.
     pub fn is_type(&self, file: &str, name: &str) -> bool {
-        self.lookup(file, name, false).is_some()
+        self.type_named(file, name).is_some()
+    }
+
+    /// The struct or enum called `name` in `file`.
+    pub fn type_named(&self, file: &str, name: &str) -> Option<DefId> {
+        self.lookup(file, name, false)
     }
 
     /// Tasks and workflows that use a struct or enum, through others or not.

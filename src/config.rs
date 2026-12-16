@@ -27,7 +27,7 @@ Settings:
     rename-similarity = 0.7
     move-similarity = 0.5";
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Config {
     /// What runs the tests of one target, from the repo root. `{file}` and
@@ -121,7 +121,7 @@ fn fill(template: &str, values: &[(&str, &str)]) -> String {
 
 /// A name as one word for a POSIX shell. Names come from the repo's files and
 /// may be anything; the printed command is meant to be pasted or run as is.
-fn quote(name: &str) -> String {
+pub fn quote(name: &str) -> String {
     let plain = |c: char| c.is_ascii_alphanumeric() || "_-./".contains(c);
     if !name.is_empty() && name.chars().all(plain) {
         name.to_string()

@@ -12,10 +12,11 @@ use waddle::broken::Broken;
 use waddle::config::{self, Config};
 use waddle::containers::{self, Image};
 use waddle::coverage::{self, Test};
-use waddle::diff::{self, Change, Effect};
+use waddle::diff::{self, Change, Effect, Touched};
 use waddle::flow::{Flow, Seeds, Taint, Tracer};
 use waddle::history::{Commit, History};
-use waddle::model::{Kind, Port};
+use waddle::model::{Def, Kind, Port};
+use waddle::reach::{Reach, Reason, Side, Verdict};
 use waddle::repo::{DefId, Repo, find_root, merge_base};
 use waddle::style::{self, BAD, GOOD, KIND, MATCH, NAME, PLACE, SECTION, WARN, paint};
 use waddle::why::{self, Layout, Via, What};
@@ -57,6 +58,9 @@ enum Command {
         /// Show inputs and outputs
         #[arg(short, long)]
         long: bool,
+        /// Leave out tasks that nothing in the repository calls
+        #[arg(long)]
+        called: bool,
     },
     /// Find definitions, steps, inputs and outputs by name
     ///
@@ -99,6 +103,9 @@ enum Command {
         /// Leave out changes with a weaker effect than this
         #[arg(long, value_name = "EFFECT")]
         min: Option<Min>,
+        /// Leave out tasks that nothing in the repository calls
+        #[arg(long)]
+        called: bool,
     },
     /// Trace a change to downstream steps, final outputs and tests
     #[command(after_long_help = config::HELP)]
@@ -113,6 +120,9 @@ enum Command {
         /// Leave out changes with a weaker effect than this
         #[arg(long, value_name = "EFFECT", requires = "diff")]
         min: Option<Min>,
+        /// Leave out tasks that nothing in the repository calls
+        #[arg(long, requires = "diff")]
+        called: bool,
         /// Leave out the steps
         #[arg(short, long)]
         summary: bool,
@@ -151,12 +161,18 @@ enum Command {
     Containers {
         /// Only images, version comments or tasks that match this regular expression
         pattern: Option<String>,
+        /// Leave out tasks that nothing in the repository calls
+        #[arg(long)]
+        called: bool,
     },
     /// Show which tasks and workflows have sprocket tests
     Tests {
         /// Only those without any
         #[arg(long)]
         missing: bool,
+        /// Leave out tasks that nothing in the repository calls
+        #[arg(long)]
+        called: bool,
     },
     /// Print definitions, calls, data flow and tests as JSON
     Graph,
@@ -238,11 +254,14 @@ from it."
     };
     let emit = |v: Value| println!("{}", serde_json::to_string_pretty(&v).expect("plain JSON"));
     match cli.command {
-        Command::List { path, long } => {
+        Command::List { path, long, called } => {
             let repo = disk()?;
-            let ids: Vec<DefId> = (0..repo.defs.len())
+            let mut ids: Vec<DefId> = (0..repo.defs.len())
                 .filter(|i| path.as_ref().is_none_or(|p| repo.defs[*i].file.contains(p)))
                 .collect();
+            if called {
+                keep_called(&repo, &mut ids);
+            }
             if cli.json {
                 emit(ids.iter().map(|i| json::with_ports(&repo, *i)).collect());
             } else {
@@ -343,8 +362,12 @@ from it."
             }
             Ok(true)
         }
-        Command::Diff { revisions, min } => {
-            let diff = Diff::new(&root, &config, &revisions, min)?;
+        Command::Diff {
+            revisions,
+            min,
+            called,
+        } => {
+            let diff = Diff::new(&root, &config, &revisions, min, called)?;
             if cli.json {
                 emit(
                     json!({"changes": diff.changes_json(false), "broken": diff.broken_json(), "notCompared": diff.not_compared()}),
@@ -366,6 +389,7 @@ from it."
             name,
             diff,
             min,
+            called,
             summary,
             all,
             tests,
@@ -373,6 +397,10 @@ from it."
             let disk_repo;
             let made;
             let report = if let Some(name) = &name {
+                // clap doesn't enforce `requires` on an argument that `name` excludes
+                if called || min.is_some() {
+                    bail!("--called and --min only work with --diff");
+                }
                 disk_repo = disk()?;
                 let id = one(&disk_repo, name)?;
                 if !disk_repo.defs[id].kind.callable() {
@@ -387,16 +415,20 @@ from it."
                 };
                 Impact::new(&disk_repo, &config, seeds, None)
             } else {
-                made = Diff::new(&root, &config, diff.as_deref().unwrap_or("HEAD"), min)?;
+                made = Diff::new(
+                    &root,
+                    &config,
+                    diff.as_deref().unwrap_or("HEAD"),
+                    min,
+                    called,
+                )?;
                 let seeds = diff::seeds(&made.old, &made.new, &made.changes);
                 Impact::new(&made.new, &config, seeds, Some(&made))
             };
             if tests && cli.json {
                 emit(report.tests_json());
             } else if tests {
-                for command in report.commands().values() {
-                    println!("{command}");
-                }
+                report.print_commands();
             } else if cli.json {
                 emit(report.json());
             } else {
@@ -441,7 +473,7 @@ from it."
             Ok(any)
         }
         Command::Blame { output, revisions } => {
-            let diff = Diff::new(&root, &config, &revisions, None)?;
+            let diff = Diff::new(&root, &config, &revisions, None, false)?;
             let found = why::outputs(&diff.new, &output);
             if found.is_empty() {
                 if !why::outputs(&diff.old, &output).is_empty() {
@@ -514,7 +546,7 @@ from it."
             }
             Ok(any)
         }
-        Command::Containers { pattern } => {
+        Command::Containers { pattern, called } => {
             let repo = disk()?;
             let pattern = pattern
                 .map(|p| regex::RegexBuilder::new(&p).case_insensitive(true).build())
@@ -530,6 +562,16 @@ from it."
                 !image.tasks.is_empty()
             });
             without.retain(|t| hit(&repo.defs[*t].name));
+            if called {
+                let tasks = images.iter().flat_map(|i| &i.tasks).map(|u| u.task);
+                let tasks: BTreeSet<DefId> = tasks.chain(without.iter().copied()).collect();
+                keep_called(&repo, &mut tasks.into_iter().collect());
+                images.retain_mut(|image| {
+                    image.tasks.retain(|u| u.called);
+                    !image.tasks.is_empty()
+                });
+                without.retain(|t| repo.called(*t));
+            }
             if cli.json {
                 emit(containers_json(&repo, &images, &without));
             } else {
@@ -538,13 +580,16 @@ from it."
             }
             Ok(!images.is_empty() || !without.is_empty())
         }
-        Command::Tests { missing } => {
+        Command::Tests { missing, called } => {
             let repo = disk()?;
             let found = load_tests(&repo, &config);
-            let ids: Vec<DefId> = (0..repo.defs.len())
+            let mut ids: Vec<DefId> = (0..repo.defs.len())
                 .filter(|i| repo.defs[*i].kind.callable())
                 .filter(|i| !missing || found.iter().all(|t| t.target != *i))
                 .collect();
+            if called {
+                keep_called(&repo, &mut ids);
+            }
             let of = |id: DefId| found.iter().filter(move |t| t.target == id);
             if cli.json {
                 emit(
@@ -598,8 +643,21 @@ fn warn_skipped(repo: &Repo) {
     }
 }
 
+/// Drop the tasks that nothing calls, and say how many.
+fn keep_called(repo: &Repo, ids: &mut Vec<DefId>) {
+    let before = ids.len();
+    ids.retain(|id| repo.called(*id));
+    note_uncalled(before - ids.len(), "task", "that nothing here calls");
+}
+
+fn note_uncalled(hidden: usize, what: &str, of: &str) {
+    if hidden > 0 {
+        eprintln!("{} hid {} {of}", paint(WARN, "note:"), plural(hidden, what));
+    }
+}
+
 fn load_tests(repo: &Repo, config: &Config) -> Vec<Test> {
-    let (tests, problems) = coverage::load(repo, config);
+    let (tests, problems) = coverage::load(repo, config.clone());
     for (file, why) in problems {
         eprintln!("{} {file}: {why}", paint(WARN, "warning:"));
     }
@@ -613,6 +671,8 @@ struct Diff {
     new: Repo,
     changes: Vec<Change>,
     broken: Vec<Broken>,
+    /// Leave out tasks that nothing calls.
+    only_called: bool,
 }
 
 impl Diff {
@@ -621,12 +681,22 @@ impl Diff {
         config: &Config,
         revisions: &str,
         min: Option<Min>,
+        only_called: bool,
     ) -> Result<Self> {
         let range = range(root, revisions)?;
         let (old, new) = versions(root, &range)?;
         let mut changes = diff::compare(&old, &new, config);
         if let Some(min) = min {
             diff::keep(&mut changes, min.effect());
+        }
+        if only_called {
+            let before = changes.len();
+            // one whose last call was removed still matters
+            changes.retain(|c| {
+                c.old.is_some_and(|o| old.called(o)) || c.new.is_some_and(|n| new.called(n))
+            });
+            let hidden = before - changes.len();
+            note_uncalled(hidden, "change", "to tasks that nothing here calls");
         }
         let broken = broken::since(&old, &new);
         Ok(Diff {
@@ -635,6 +705,7 @@ impl Diff {
             new,
             changes,
             broken,
+            only_called,
         })
     }
 
@@ -1275,6 +1346,90 @@ fn why_json(
     v
 }
 
+/// Whether each test gets to the change, in the version before it or after it.
+fn verdicts(
+    repo: &Repo,
+    diff: Option<&Diff>,
+    sources: &BTreeSet<DefId>,
+    tests: Vec<Test>,
+) -> Vec<(Test, Verdict)> {
+    let (before, after) = match diff {
+        Some(d) => diff::touched(&d.old, repo, &d.changes),
+        None => {
+            let defs = sources.iter().copied().collect();
+            let after = Touched {
+                defs,
+                ..Touched::default()
+            };
+            (Touched::default(), after)
+        }
+    };
+    let after = Side::new(repo, &after);
+    let before = diff.map(|d| (d, Side::new(&d.old, &before)));
+    // the same target in the old version, which may have had another name
+    let earlier = |d: &Diff, id: DefId| match d.changes.iter().find(|c| c.new == Some(id)) {
+        Some(c) => c.old,
+        None => {
+            let new = &repo.defs[id];
+            let same = |o: &Def| (o.kind, &o.file, &o.name) == (new.kind, &new.file, &new.name);
+            d.old.defs.iter().position(same)
+        }
+    };
+    let verdict = |t: &Test| {
+        let now = after.verdict(t.target, t);
+        let then = before.as_ref().and_then(|(d, side)| {
+            let target = earlier(d, t.target)?;
+            Some(side.verdict(target, t))
+        });
+        match then {
+            Some(then) if then.reach > now.reach => then,
+            Some(then) if now.reach == Reach::No && now.reasons.is_empty() => then,
+            _ => now,
+        }
+    };
+    tests
+        .into_iter()
+        .map(|t| {
+            let v = verdict(&t);
+            (t, v)
+        })
+        .collect()
+}
+
+/// The tests of one target that don't get to the change, and what stops them.
+fn print_misses(tests: &[&(Test, Verdict)], all: bool) {
+    if tests.is_empty() {
+        return;
+    }
+    let names: Vec<String> = tests.iter().map(|t| t.0.name.clone()).collect();
+    println!(
+        "    {}: {}",
+        paint(
+            WARN,
+            count(tests.len(), "doesn't reach it", "don't reach it")
+        ),
+        some(&names, if all { usize::MAX } else { 4 })
+    );
+    print_reasons(tests);
+}
+
+fn print_reasons(tests: &[&(Test, Verdict)]) {
+    let reasons: BTreeSet<&Reason> = tests.iter().flat_map(|t| &t.1.reasons).collect();
+    for r in reasons {
+        let place = format!("{}:{}", r.file, r.line);
+        println!(
+            "      `{}` is {}  {}",
+            r.expression,
+            r.is,
+            paint(PLACE, place)
+        );
+    }
+}
+
+fn count(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
 struct Impact<'a> {
     repo: &'a Repo,
     /// The definitions the change is in.
@@ -1282,7 +1437,8 @@ struct Impact<'a> {
     diff: Option<&'a Diff>,
     /// Affected entry points.
     entries: Vec<(DefId, std::rc::Rc<Flow>)>,
-    tests: Vec<Test>,
+    /// The tests of what changed and of everything that calls it.
+    tests: Vec<(Test, Verdict)>,
     /// Whether the repo has sprocket tests at all.
     tested: bool,
 }
@@ -1316,6 +1472,15 @@ impl<'a> Impact<'a> {
         let mut tests = load_tests(repo, config);
         let tested = !tests.is_empty();
         tests.retain(|t| exposed.contains(&t.target));
+        if let Some(d) = diff.filter(|d| d.only_called) {
+            // the users of an edited struct can be tasks that nothing calls
+            let before = tests.len();
+            let changed = |id| d.changes.iter().any(|c| c.new == Some(id));
+            tests.retain(|t| repo.called(t.target) || changed(t.target));
+            let hidden = before - tests.len();
+            note_uncalled(hidden, "test", "of unchanged tasks that nothing here calls");
+        }
+        let tests = verdicts(repo, diff, &sources, tests);
         Impact {
             repo,
             sources,
@@ -1326,17 +1491,54 @@ impl<'a> Impact<'a> {
         }
     }
 
-    /// What runs the tests of each target.
-    fn commands(&self) -> BTreeMap<DefId, &str> {
-        let tests = self.tests.iter();
-        tests
-            .map(|t| (t.target, t.target_command.as_str()))
-            .collect()
+    /// The tests of each target.
+    fn targets(&self) -> BTreeMap<DefId, Vec<&(Test, Verdict)>> {
+        let mut targets: BTreeMap<DefId, Vec<_>> = BTreeMap::new();
+        for t in &self.tests {
+            targets.entry(t.0.target).or_default().push(t);
+        }
+        targets
+    }
+
+    /// What runs the tests of each target, if any of them gets to the change.
+    fn print_commands(&self) {
+        let (mut left_out, mut extra) = (0, 0);
+        for tests in self.targets().values() {
+            let misses = tests.iter().filter(|t| t.1.reach == Reach::No).count();
+            if misses == tests.len() {
+                left_out += misses;
+            } else {
+                extra += misses;
+                println!("{}", tests[0].0.target_command);
+            }
+        }
+        let note = paint(WARN, "note:");
+        if left_out > 0 {
+            eprintln!(
+                "{note} left out {} the change; --json lists them",
+                count(
+                    left_out,
+                    "test that doesn't reach",
+                    "tests that don't reach"
+                )
+            );
+        }
+        if extra > 0 {
+            eprintln!(
+                "{note} these commands also run {} the change; --json has a command for each test",
+                count(extra, "test that doesn't reach", "tests that don't reach")
+            );
+        }
     }
 
     fn tests_json(&self) -> Value {
-        let tests = self.tests.iter();
-        tests.map(|t| json::test(self.repo, t)).collect()
+        let tests = self.tests.iter().map(|(t, verdict)| {
+            let mut v = json::test(self.repo, t);
+            v["reaches"] = json!(verdict.reach);
+            v["because"] = json!(verdict.reasons);
+            v
+        });
+        tests.collect()
     }
 
     fn json(&self) -> Value {
@@ -1427,7 +1629,7 @@ impl<'a> Impact<'a> {
                     some(&names, 8)
                 );
             }
-        } else if c.effect == Effect::Results && c.new.is_some_and(|n| !self.called(n)) {
+        } else if c.effect == Effect::Results && c.new.is_some_and(|n| !self.repo.called(n)) {
             println!("  {}", paint(WARN, "no workflow here calls it"));
         } else if c.effect == Effect::Results && c.new.is_some() && diff.changes.len() > 1 {
             let reached: Vec<String> = diff
@@ -1447,12 +1649,6 @@ impl<'a> Impact<'a> {
         }
     }
 
-    /// Whether a workflow in the repo runs it, or it is a workflow itself.
-    fn called(&self, id: DefId) -> bool {
-        self.repo.defs[id].kind == Kind::Workflow
-            || self.repo.calls.iter().any(|c| c.to == Some(id))
-    }
-
     fn print_tests(&self, all: bool) {
         if !self.tested {
             return;
@@ -1460,24 +1656,37 @@ impl<'a> Impact<'a> {
         println!();
         if self.tests.is_empty() {
             println!("{}", paint(WARN, "no sprocket tests cover this"));
+            return;
+        }
+        let reaching = self.tests.iter().filter(|t| t.1.reach != Reach::No).count();
+        if reaching == 0 {
+            println!("{}", paint(WARN, "no sprocket test reaches this"));
         } else {
-            println!(
-                "{}: {}",
-                paint(NAME, "tests that cover this"),
-                self.tests.len()
-            );
-            for (target, command) in self.commands() {
-                println!("  {command}");
-                let of = self.tests.iter().filter(|t| t.target == target);
-                let shown = if all { usize::MAX } else { 8 };
-                for t in of.clone().take(shown) {
-                    println!("    {}{}", t.name, tags(t));
-                }
-                let more = of.count().saturating_sub(shown);
-                if more > 0 {
-                    println!("    and {more} more; --all lists them");
-                }
+            println!("{}: {reaching}", paint(NAME, "tests that cover this"));
+        }
+        let shown = if all { usize::MAX } else { 8 };
+        for (target, mut tests) in self.targets() {
+            tests.sort_by_key(|t| std::cmp::Reverse(t.1.reach));
+            let (reach, miss): (Vec<_>, Vec<_>) =
+                tests.into_iter().partition(|t| t.1.reach != Reach::No);
+            match reach.first() {
+                Some((t, _)) => println!("  {}", t.target_command),
+                None => println!("  {}", label(self.repo, target)),
             }
+            for (t, verdict) in reach.iter().take(shown) {
+                let maybe = if verdict.reach == Reach::Maybe {
+                    "  (may not reach it)"
+                } else {
+                    ""
+                };
+                println!("    {}{}{maybe}", t.name, tags(t));
+            }
+            let more = reach.len().saturating_sub(shown);
+            if more > 0 {
+                println!("    and {more} more; --all lists them");
+            }
+            print_reasons(&reach);
+            print_misses(&miss, all);
         }
     }
 

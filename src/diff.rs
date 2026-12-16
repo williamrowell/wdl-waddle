@@ -1,7 +1,7 @@
 //! What changed between two versions, per definition and section, and whether
 //! it can change results.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::Serialize;
 
@@ -623,6 +623,51 @@ fn edit(a: &Node, b: &Node) -> Option<Edit> {
         }
         _ => Some(Edit::Whole),
     }
+}
+
+/// The definitions and workflow statements that differ in one version.
+#[derive(Debug, Default)]
+pub struct Touched {
+    pub defs: HashSet<DefId>,
+    pub nodes: HashMap<DefId, HashSet<usize>>,
+}
+
+/// What `changes` touch in the old version and in the new one, apart from
+/// documentation and formatting. The users of an edited struct count.
+pub fn touched(old: &Repo, new: &Repo, changes: &[Change]) -> (Touched, Touched) {
+    let (mut before, mut after) = (Touched::default(), Touched::default());
+    for c in changes {
+        match c.effect {
+            Effect::Docs | Effect::Formatting => {}
+            Effect::Type => {
+                before
+                    .defs
+                    .extend(c.old.iter().flat_map(|o| old.type_users(*o)));
+                after
+                    .defs
+                    .extend(c.new.iter().flat_map(|n| new.type_users(*n)));
+            }
+            Effect::Resources | Effect::Additions | Effect::Results => {
+                if let (Some(o), Some(n)) = (c.old, c.new)
+                    && new.defs[n].kind == Kind::Workflow
+                {
+                    let nodes = |a, x, b, y| -> HashSet<usize> {
+                        let changed = changed_nodes(a, x, b, y).into_iter();
+                        changed.filter_map(|s| s.node).collect()
+                    };
+                    let (x, y) = (nodes(new, n, old, o), nodes(old, o, new, n));
+                    if !x.is_empty() || !y.is_empty() {
+                        before.nodes.insert(o, x);
+                        after.nodes.insert(n, y);
+                        continue;
+                    }
+                }
+                before.defs.extend(c.old);
+                after.defs.extend(c.new);
+            }
+        }
+    }
+    (before, after)
 }
 
 /// The starting points for tracing `changes` through the new version.

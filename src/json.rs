@@ -128,6 +128,7 @@ pub fn test(repo: &Repo, t: &Test) -> Value {
         "target": id_of(repo, t.target),
         "tags": t.tags,
         "file": t.file,
+        "submodule": t.submodule,
         "command": t.command,
         "targetCommand": t.target_command,
     })

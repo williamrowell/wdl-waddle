@@ -51,6 +51,12 @@ Run these anywhere in a git repository.
 | `waddle graph` | All definitions, calls, type uses, data flow and tests, as JSON |
 | `waddle skill` | Instructions for AI agents |
 
+`list`, `diff`, `impact --diff`, `containers` and `tests` take `--called`, which
+leaves out tasks that nothing in the repository calls, as in a shared library
+that holds more than one pipeline needs. A note on stderr says how many. In a
+diff, a task stays if either version calls it. Workflows always stay, and so do
+the tasks they call, even if nothing calls the workflow.
+
 When two files define the same name, use `file.wdl:name`.
 
 `REVISIONS` is one of:
@@ -158,16 +164,37 @@ required input that isn't passed. They don't check types; `sprocket check` does.
 ### Tests
 
 `impact` lists [`sprocket test`](https://sprocket.bio) tests that target the
-changed definition or anything that calls it. To run just those after an edit:
+changed definition or anything that calls it. It follows each test's inputs
+through the `if`s and `scatter`s on the way, and says which tests never get to
+the change:
+
+```
+tests that cover this: 2
+  sprocket test main.wdl --exact --target germline
+    trio
+    gpu [slow]
+    1 doesn't reach it: cpu
+      `use_gpu` is false  main.wdl:31
+```
+
+A condition that depends on what a task computes is only known when the test
+runs. Tests that it decides about are marked `may not reach it`, with the
+condition. With `--diff`, a test counts if it gets to the change in either
+version, so removing a step doesn't hide the tests that ran it.
+
+To run the tests after an edit:
 
 ```sh
 waddle impact --diff --tests | sh
 ```
 
-Each command runs every test of its target, and `impact` lists their names and
-tags. To run fewer, take the `command` of single tests from `--tests --json`:
+Targets where no test reaches the change are left out. Each command runs every
+test of its target. To run fewer, take the `command` of single tests from
+`--tests --json`, where `reaches` is `yes`, `maybe` or `no` and `because` holds
+the conditions:
 
 ```sh
+waddle impact --diff --tests --json | jq -r '.[] | select(.reaches != "no") | .command'
 waddle impact --diff --tests --json | jq -r '.[] | select(.tags | index("quick")) | .command'
 ```
 
@@ -176,6 +203,10 @@ yourself. `--exact` applies to both `--target` and `--filter`, so give the
 test's full name. Leave `--exact` out to match part of a name, but then
 `--target` also runs the tests of any other task or workflow in the file whose
 name contains it.
+
+The tests of a submodule run inside it, as in `(cd lib && sprocket test ...)`,
+so that sprocket finds their fixtures, and with the submodule's own
+[settings](#settings). In JSON, `submodule` says which one a test is in.
 
 ## Containers
 
@@ -280,7 +311,8 @@ waddle quotes the file, target and test names it fills in, so a name with spaces
 or shell characters stays one word; don't put quotes around the placeholders
 yourself. The rest of the command is printed as
 written: treat a `.waddle.toml` like a Makefile, and read it before running
-commands from a branch you don't trust.
+commands from a branch you don't trust. That goes for the one in a submodule
+too, which sets the commands for the submodule's tests.
 
 ## Agents
 

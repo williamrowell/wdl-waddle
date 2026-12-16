@@ -286,10 +286,7 @@ workflow w {
     for (mark, use_) in [
         ("#CALL", "Array[String] names = keys(images)"),
         ("#CALL", "call u { input: images = images }"),
-        (
-            "#CALL",
-            "call u { input: images }",
-        ),
+        ("#CALL", "call u { input: images }"),
         ("#OUT", "\n    Map[String, String] all = images"),
     ] {
         let used = base.replacen(mark, use_, 1);
@@ -1396,4 +1393,228 @@ workflow w {
     let out = repo.text(&["blame", "one", "start..side"]);
     assert!(out.contains("incomplete: 2 commits"), "{out}");
     assert!(out.contains("commit not found"), "{out}");
+}
+
+const GATED: &str = "version 1.2
+import \"lib.wdl\"
+workflow w {
+  input {
+    File f
+    Boolean fast = true
+    Array[File] more = []
+  }
+  if (fast) { call lib.a { input: x = f } }
+  if (!fast) { call lib.b { input: x = f } }
+  scatter (m in more) { call lib.c { input: x = m } }
+  if (read_string(b.out) == \"x\") { call lib.d { input: x = f } }
+}
+";
+
+/// The tests of `w` in `GATED`, by whether `--tests` says they reach it.
+fn reaching(repo: &Repo, args: &[&str], answer: &str) -> Vec<String> {
+    let tests = repo.json(&[args, &["--tests"]].concat());
+    let tests = tests.as_array().unwrap().iter();
+    let tests = tests.filter(|t| t["reaches"] == answer);
+    tests.map(|t| s(&t["name"])).collect()
+}
+
+fn gated() -> Repo {
+    let lib = ["a", "b", "c", "d"].map(task).concat();
+    let tests = "w:
+  - name: plain
+    inputs: {f: [x.txt]}
+  - name: slow
+    inputs: {f: [x.txt], fast: [false]}
+  - name: both
+    inputs: {f: [x.txt], fast: [true, false]}
+  - name: more
+    inputs: {$together: {f: [x.txt], more: [[y.txt]]}}
+";
+    Repo::new(&[
+        ("lib.wdl", &format!("version 1.2\n{lib}")),
+        ("main.wdl", GATED),
+        ("main.yaml", tests),
+    ])
+}
+
+#[test]
+fn tests_that_skip_the_change_are_marked() {
+    let repo = gated();
+    let of = |name, answer| reaching(&repo, &["impact", name], answer);
+    assert_eq!(of("a", "yes"), ["plain", "both", "more"]);
+    assert_eq!(of("a", "no"), ["slow"]);
+    assert_eq!(of("b", "yes"), ["slow", "both"]);
+    assert_eq!(of("c", "yes"), ["more"]);
+    assert_eq!(of("c", "maybe"), Vec::<String>::new());
+    // depends on what a task computes
+    assert_eq!(of("d", "maybe").len(), 4);
+    assert_eq!(of("w", "yes").len(), 4);
+
+    let tests = repo.json(&["impact", "a", "--tests"]);
+    let why = serde_json::json!([
+        {"file": "main.wdl", "line": 9, "expression": "fast", "is": "false"}
+    ]);
+    assert_eq!(tests[1]["because"], why);
+    assert_eq!(tests[0]["because"], serde_json::json!([]));
+    let out = repo.text(&["impact", "a"]);
+    assert!(out.contains("tests that cover this: 3\n"), "{out}");
+    let miss = "    1 doesn't reach it: slow\n      `fast` is false  main.wdl:9\n";
+    assert!(out.contains(miss), "{out}");
+    let out = repo.text(&["impact", "d"]);
+    let maybe = "more  (may not reach it)\n      `read_string(b.out) == \"x\"` is unknown";
+    assert!(out.contains(maybe), "{out}");
+
+    // a target is left out only if none of its tests reach the change
+    let commands = |name| {
+        let out = repo.run(&["impact", name, "--tests"]);
+        let text = |bytes| String::from_utf8(bytes).unwrap();
+        (text(out.stdout), text(out.stderr))
+    };
+    let (out, note) = commands("a");
+    assert_eq!(out, "sprocket test main.wdl --exact --target w\n");
+    assert!(note.contains("also run 1 test that doesn't"), "{note}");
+    repo.write(
+        "main.yaml",
+        "w:\n  - name: slow\n    inputs: {f: [x.txt], fast: [false]}\n",
+    );
+    let (out, note) = commands("a");
+    assert_eq!(out, "");
+    assert!(note.contains("left out 1 test that doesn't"), "{note}");
+    let out = repo.text(&["impact", "a"]);
+    assert!(out.contains("no sprocket test reaches this"), "{out}");
+
+    // inputs that can't be followed
+    for inputs in ["{f: [x.txt], a.x: [y.txt]}", "{f: x.txt}", "{fast: []}"] {
+        repo.write(
+            "main.yaml",
+            &format!("w:\n  - name: odd\n    inputs: {inputs}\n"),
+        );
+        assert_eq!(of("a", "maybe"), ["odd"], "{inputs}");
+    }
+}
+
+#[test]
+fn a_test_that_reached_the_old_version_counts() {
+    let repo = gated();
+    repo.commit();
+    let edit = |from: &str, to: &str| repo.write("main.wdl", &GATED.replace(from, to));
+    let of = |answer| reaching(&repo, &["impact", "--diff"], answer);
+    // a step that only `slow` ran, and now nothing does
+    edit("if (!fast) {", "if (false) {");
+    assert_eq!(of("yes"), ["slow", "both"]);
+    assert_eq!(of("no"), ["plain", "more"]);
+    edit("  if (!fast) { call lib.b { input: x = f } }\n", "");
+    assert!(of("yes").contains(&"slow".to_string()));
+    assert!(!of("no").contains(&"slow".to_string()));
+    // an argument of a step that doesn't run
+    edit("{ input: x = m }", "{ input: x = f }");
+    assert_eq!(of("yes"), ["more"]);
+    // a new default is read whatever the test passes
+    edit("fast = true", "fast = false");
+    assert_eq!(of("yes").len(), 4);
+}
+
+#[test]
+fn tests_in_a_submodule_run_there() {
+    let lib = format!("version 1.0\n{}", task("a"));
+    let sub = Repo::new(&[("t/a.wdl", &lib), ("t/a.yaml", "a:\n  - name: smoke\n")]);
+    sub.commit();
+    let repo = Repo::new(&[
+        ("b.wdl", &lib),
+        ("b.yaml", "a:\n  - name: smoke\n"),
+        (".waddle.toml", "test-command = \"mine {file}\"\n"),
+    ]);
+    repo.commit();
+    let url = sub.path().to_str().unwrap();
+    let allow = "protocol.file.allow=always";
+    repo.git(&["-c", allow, "submodule", "--quiet", "add", url, "my lib"]);
+
+    let command = "(cd 'my lib' && sprocket test t/a.wdl --exact --target a";
+    let tests = repo.json(&["impact", "my lib/t/a.wdl:a", "--tests"]);
+    assert_eq!(tests[0]["submodule"], "my lib");
+    assert_eq!(s(&tests[0]["targetCommand"]), format!("{command})"));
+    assert_eq!(
+        s(&tests[0]["command"]),
+        format!("{command} --filter smoke)")
+    );
+    let tests = repo.json(&["impact", "b.wdl:a", "--tests"]);
+    assert!(tests[0]["submodule"].is_null());
+    assert_eq!(tests[0]["command"], "mine b.wdl");
+
+    let settings = |text| {
+        repo.write("my lib/.waddle.toml", text);
+        repo.run(&["impact", "my lib/t/a.wdl:a", "--tests"])
+    };
+    let out = settings("test-command = \"make {file}\"\n").stdout;
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "(cd 'my lib' && make t/a.wdl)\n"
+    );
+    let err = String::from_utf8(settings("nope = 1\n").stderr).unwrap();
+    assert!(err.contains("my lib: settings not used"), "{err}");
+}
+
+#[test]
+fn called_leaves_out_tasks_that_nothing_calls() {
+    let image = |t: String| t.replace("  output {", "  runtime { docker: \"img\" }\n  output {");
+    let lib = format!(
+        "version 1.0\nstruct S {{ Int n }}\n{}{}",
+        image(task("used")),
+        image(task("spare").replace("File x", "File x\n    S? s"))
+    );
+    let main = "version 1.0\nimport \"lib.wdl\"\nworkflow w {\n  input { File f }\n  call lib.used { input: x = f }\n}\n";
+    let repo = Repo::new(&[
+        ("lib.wdl", &lib),
+        ("lib.yaml", "used: [{name: u}]\nspare: [{name: s}]\n"),
+        ("main.wdl", main),
+    ]);
+    repo.commit();
+    let named = |v: &Value| -> Vec<String> {
+        let items = v.as_array().unwrap().iter();
+        items.map(|i| s(&i["name"])).collect()
+    };
+    let both = |args: &[&str]| {
+        let out = repo.run(args);
+        let text = |bytes| String::from_utf8(bytes).unwrap();
+        (text(out.stdout), text(out.stderr))
+    };
+    for command in ["list", "containers", "tests"] {
+        assert!(repo.text(&[command]).contains("spare"), "{command}");
+        let (out, note) = both(&[command, "--called"]);
+        assert!(out.contains("used") && !out.contains("spare"), "{out}");
+        assert!(
+            note.contains("hid 1 task that nothing here calls"),
+            "{note}"
+        );
+    }
+    assert!(repo.text(&["list", "--called"]).contains("struct S"));
+
+    repo.write("lib.wdl", &lib.replace("echo", "date"));
+    assert_eq!(named(&repo.json(&["diff"])["changes"]).len(), 2);
+    let v = repo.json(&["impact", "--diff", "--called"]);
+    assert_eq!(named(&v["changes"]), ["used"]);
+    assert_eq!(named(&v["tests"]), ["u"]);
+    let (_, note) = both(&["diff", "--called"]);
+    assert!(
+        note.contains("hid 1 change to tasks that nothing"),
+        "{note}"
+    );
+
+    // the test of a task that only uses an edited struct
+    repo.write("lib.wdl", &lib.replace("Int n", "Float n"));
+    assert_eq!(named(&repo.json(&["impact", "--diff", "--tests"])), ["s"]);
+    let args = ["impact", "--diff", "--tests", "--called"];
+    assert!(repo.json(&args).as_array().unwrap().is_empty());
+    assert!(both(&args).1.contains("hid 1 test of"));
+
+    // edited, and its only call removed
+    repo.write("lib.wdl", &lib.replace("echo", "date"));
+    repo.write("main.wdl", &main.replace("call lib.used", "call lib.spare"));
+    let v = repo.json(&["diff", "--called"]);
+    assert_eq!(named(&v["changes"]), ["used", "spare", "w"]);
+
+    for flag in [&["--called"][..], &["--min", "docs"]] {
+        let out = repo.run(&[&["impact", "used"], flag].concat());
+        assert_eq!(out.status.code(), Some(2));
+    }
 }
