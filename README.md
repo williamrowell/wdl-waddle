@@ -66,7 +66,7 @@ When two files define the same name, use `file.wdl:name`.
 - `A...B`: what `B` changed since it left `A`, as in a pull request. `main...`
   means the current branch.
 
-Every command except `skill` takes `--json`. Output is coloured in a
+Every command except `skill` takes `--json`. Output is colored in a
 terminal; `--color never` or `NO_COLOR=1` turns that off.
 
 `list`, `find`, `grep` and `containers` exit with 1 when nothing matches, as do

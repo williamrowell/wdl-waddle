@@ -1,4 +1,4 @@
-//! Colours for text output. `anstream` drops them when they are not wanted.
+//! Colors for text output. `anstream` drops them when they are not wanted.
 
 use std::fmt::Display;
 

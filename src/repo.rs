@@ -209,7 +209,7 @@ pub fn merge_base(root: &Path, a: &str, b: &str) -> Result<String> {
 }
 
 impl Repo {
-    /// The files on disk, honouring `.gitignore`.
+    /// The files on disk, honoring `.gitignore`.
     pub fn from_disk(root: &Path) -> Result<Self> {
         let mut files = Vec::new();
         for entry in ignore::WalkBuilder::new(root).build() {

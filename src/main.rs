@@ -36,7 +36,7 @@ struct Cli {
     /// Output as JSON
     #[arg(long, global = true)]
     json: bool,
-    /// When to colour text output
+    /// When to color text output
     #[arg(long, global = true, value_name = "WHEN", default_value = "auto")]
     color: Color,
     #[command(subcommand)]

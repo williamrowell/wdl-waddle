@@ -634,16 +634,16 @@ fn problems_are_reported_not_hidden() {
 }
 
 #[test]
-fn colour_is_for_terminals_and_never_in_json() {
+fn color_is_for_terminals_and_never_in_json() {
     let repo = Repo::new(&[("a.wdl", &format!("version 1.0\n{}", task("one")))]);
     assert!(!repo.text(&["list"]).contains('\x1b'));
     let always = repo.text(&["--color", "always", "grep", "one"]);
     assert!(always.contains("\x1b[1m\x1b[31mone\x1b[0m"), "{always:?}");
     for args in [["list", "--json"], ["impact", "one"]] {
         let plain = repo.text(&args);
-        let coloured = repo.text(&[&["--color", "always"][..], &args].concat());
-        assert_eq!(coloured.contains('\x1b'), args[1] != "--json");
-        assert_eq!(anstream::adapter::strip_str(&coloured).to_string(), plain);
+        let colored = repo.text(&[&["--color", "always"][..], &args].concat());
+        assert_eq!(colored.contains('\x1b'), args[1] != "--json");
+        assert_eq!(anstream::adapter::strip_str(&colored).to_string(), plain);
     }
 }
 
