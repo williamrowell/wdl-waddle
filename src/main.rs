@@ -13,6 +13,7 @@ use waddle::config::{self, Config};
 use waddle::containers::{self, Image};
 use waddle::coverage::{self, Test};
 use waddle::diff::{self, Change, Effect, Touched};
+use waddle::exercise::{self, Exercise};
 use waddle::flow::{Flow, Seeds, Taint, Tracer};
 use waddle::history::{Commit, History};
 use waddle::model::{Def, Kind, Port};
@@ -170,6 +171,10 @@ enum Command {
         /// Only those without any
         #[arg(long)]
         missing: bool,
+        /// Show what the tests leave out: branches not taken, outputs not
+        /// checked and inputs not varied. Worked out without running them
+        #[arg(long, conflicts_with = "missing")]
+        coverage: bool,
         /// Leave out tasks that nothing in the repository calls
         #[arg(long)]
         called: bool,
@@ -580,7 +585,11 @@ from it."
             }
             Ok(!images.is_empty() || !without.is_empty())
         }
-        Command::Tests { missing, called } => {
+        Command::Tests {
+            missing,
+            coverage,
+            called,
+        } => {
             let repo = disk()?;
             let found = load_tests(&repo, &config);
             let mut ids: Vec<DefId> = (0..repo.defs.len())
@@ -591,12 +600,16 @@ from it."
                 keep_called(&repo, &mut ids);
             }
             let of = |id: DefId| found.iter().filter(move |t| t.target == id);
+            let exercise = coverage.then(|| exercise::all(&repo, &found));
             if cli.json {
                 emit(
                     ids.iter()
                         .map(|i| {
                             let mut v = json::def(&repo, *i);
                             v["tests"] = of(*i).map(|t| json::test(&repo, t)).collect();
+                            if let Some(all) = &exercise {
+                                v["coverage"] = json::exercise(&repo, *i, &all[*i]);
+                            }
                             v
                         })
                         .collect(),
@@ -607,6 +620,10 @@ from it."
                 println!(
                     "no sprocket tests; for tool.wdl, sprocket looks in tool.yaml and test/tool.yaml"
                 );
+                return Ok(true);
+            }
+            if let Some(all) = &exercise {
+                print_coverage(&repo, &ids, all);
                 return Ok(true);
             }
             for id in &ids {
@@ -641,6 +658,113 @@ fn warn_skipped(repo: &Repo) {
             paint(WARN, "warning:")
         );
     }
+}
+
+/// What the tests leave out, for each definition where that is something.
+fn print_coverage(repo: &Repo, ids: &[DefId], all: &[Exercise]) {
+    let (mut ways, mut taken, mut unknown) = (0, 0, 0);
+    let (mut outputs, mut checked, mut unrun, mut full) = (0, 0, 0, 0);
+    for &id in ids {
+        let (def, e) = (&repo.defs[id], &all[id]);
+        let of = |reach| {
+            let outcomes = e.branches.iter().flat_map(|b| &b.outcomes);
+            outcomes.filter(|(_, r)| *r == reach).count()
+        };
+        let (yes, maybe) = (of(Reach::Yes), of(Reach::Maybe));
+        let total = yes + maybe + of(Reach::No);
+        ways += total;
+        taken += yes;
+        unknown += maybe;
+        outputs += def.outputs.len();
+        checked += e.checked.len();
+        if e.runs == Reach::No {
+            unrun += 1;
+            println!("{}\n  {}", label(repo, id), paint(WARN, "no test runs it"));
+            continue;
+        }
+        let unchecked: Vec<String> = def.outputs.iter().map(|o| o.name.clone()).collect();
+        let unchecked: Vec<String> = unchecked
+            .into_iter()
+            .filter(|o| !e.checked.contains(o))
+            .collect();
+        let inputs = !e.never_set.is_empty() || !e.one_value.is_empty();
+        if yes == total && unchecked.is_empty() && !inputs {
+            full += 1;
+            continue;
+        }
+        println!("{}", label(repo, id));
+        if yes < total {
+            println!(
+                "  {}: {}",
+                paint(SECTION, "branches"),
+                covered(yes, total, maybe)
+            );
+            for b in &e.branches {
+                let names = |reach| -> Vec<&str> {
+                    let outcomes = b.outcomes.iter().filter(|(_, r)| *r == reach);
+                    outcomes.map(|(name, _)| *name).collect()
+                };
+                let mut gaps = Vec::new();
+                let (never, unsure) = (names(Reach::No), names(Reach::Maybe));
+                if never.len() == b.outcomes.len() {
+                    gaps.push("is never reached".to_string());
+                } else if !never.is_empty() {
+                    gaps.push(format!("is never {}", never.join(" or ")));
+                }
+                if unsure.len() == b.outcomes.len() {
+                    gaps.push("can't be told without a run".to_string());
+                } else if !unsure.is_empty() {
+                    gaps.push(format!("may or may not be {}", unsure.join(" or ")));
+                }
+                if !gaps.is_empty() {
+                    let place = format!("{}:{}", def.file, b.line);
+                    let gaps = gaps.join(", ");
+                    println!("    `{}` {gaps}  {}", b.expression, paint(PLACE, place));
+                }
+            }
+        }
+        if !unchecked.is_empty() {
+            let custom = match e.custom {
+                0 => String::new(),
+                n => format!(", not counting custom checks in {}", plural(n, "test")),
+            };
+            println!(
+                "  {}: {} of {}{custom}",
+                paint(SECTION, "outputs checked"),
+                e.checked.len(),
+                def.outputs.len()
+            );
+            println!("    never checked: {}", some(&unchecked, 8));
+        }
+        if !e.never_set.is_empty() {
+            let inputs = some(&e.never_set, 8);
+            println!("  {}: {inputs}", paint(SECTION, "inputs never set"));
+        }
+        if !e.one_value.is_empty() {
+            let inputs = e.one_value.iter().map(|(name, v)| format!("{name} = {v}"));
+            let inputs = some(&inputs.collect::<Vec<_>>(), 8);
+            println!("  {}: {inputs}", paint(SECTION, "inputs that never vary"));
+        }
+    }
+    println!(
+        "\n{}: {}",
+        paint(NAME, "branches"),
+        covered(taken, ways, unknown)
+    );
+    println!("{}: {checked} of {outputs}", paint(NAME, "outputs checked"));
+    println!(
+        "{unrun} of {} not run by any test, {full} without gaps",
+        ids.len()
+    );
+}
+
+fn covered(yes: usize, total: usize, maybe: usize) -> String {
+    let unknown = if maybe == 0 {
+        String::new()
+    } else {
+        format!(", {maybe} unknown until run")
+    };
+    format!("{yes} of {total} covered{unknown}")
 }
 
 /// Drop the tasks that nothing calls, and say how many.

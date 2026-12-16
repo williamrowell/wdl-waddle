@@ -47,7 +47,7 @@ Run these anywhere in a git repository.
 | `waddle why OUTPUT` | The steps and workflow inputs a final output depends on. `--from NAME` shows the shortest way there from one task |
 | `waddle blame OUTPUT [REVISIONS]` | The edits that can have changed a final output, the commits that made them, and how each one reaches it |
 | `waddle containers [REGEX]` | Every image and the tasks that run in it. `REGEX` picks images, version comments or tasks |
-| `waddle tests` | Which tasks and workflows have `sprocket test` definitions. `--missing` lists those without |
+| `waddle tests` | Which tasks and workflows have `sprocket test` definitions. `--missing` lists those without, `--coverage` what the tests leave out |
 | `waddle graph` | All definitions, calls, type uses, data flow and tests, as JSON |
 | `waddle skill` | Instructions for AI agents |
 
@@ -203,6 +203,40 @@ yourself. `--exact` applies to both `--target` and `--filter`, so give the
 test's full name. Leave `--exact` out to match part of a name, but then
 `--target` also runs the tests of any other task or workflow in the file whose
 name contains it.
+
+#### What the tests leave out
+
+```console
+$ waddle tests --coverage
+workflow germline  main.wdl:6
+  branches: 5 of 9 covered, 2 unknown until run
+    `use_gpu` is never false  main.wdl:31
+    `length(bams) > 1` can't be told without a run  main.wdl:44
+    `samples` is never empty  main.wdl:52
+  outputs checked: 2 of 4
+    never checked: duplicate_metrics, phase_stats
+  inputs never set: regions_bed
+  inputs that never vary: phase = true
+```
+
+waddle works this out from the test files, without running anything. It says
+nothing about whether the tests pass, or what happens inside commands.
+
+- **Branches**: the ways each `if` and `scatter` can go, in any test that gets
+  there, also through a workflow that calls this one. An `if` has two, a
+  `scatter` three: no items, one, or several. One that goes the same way
+  whatever the inputs are is left out. Ways that depend on what a task computes,
+  or come after the point where a test may fail on purpose, are unknown.
+- **Outputs checked**: those with an assertion in a test of that task or
+  workflow itself. `Defined: true` counts, though it only shows that there is an
+  output. Programs under `custom` may check others, which waddle can't see.
+- **Inputs**: those that can be left out and always are, and Booleans with one
+  value in every test. Inputs that only set resources are left out.
+
+Not every gap needs a test. `--json` has the same for each task and workflow,
+under `coverage`, including those without gaps.
+
+#### Tests in submodules
 
 The tests of a submodule run inside it, as in `(cd lib && sprocket test ...)`,
 so that sprocket finds their fixtures, and with the submodule's own

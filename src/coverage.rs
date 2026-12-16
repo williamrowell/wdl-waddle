@@ -20,6 +20,12 @@ pub struct Test {
     pub submodule: Option<String>,
     /// As in the file: a list of values for each input.
     pub inputs: serde_json::Value,
+    /// The outputs it has assertions about.
+    pub checks: Vec<String>,
+    /// It has assertions that are programs of their own.
+    pub custom: bool,
+    /// It is meant to fail, so it may not get to the end.
+    pub fails: bool,
     /// What runs all the tests of its target, from the repo root.
     pub target_command: String,
     /// What runs only this one, if the repo has a way to.
@@ -33,6 +39,23 @@ struct Definition {
     tags: Vec<String>,
     #[serde(default)]
     inputs: serde_json::Value,
+    #[serde(default)]
+    assertions: serde_json::Value,
+}
+
+impl Definition {
+    /// The entries of a section of the assertions, apart from empty ones.
+    fn asserted(&self, section: &str) -> Vec<String> {
+        let entries = self.assertions[section].as_object();
+        let entries = entries.into_iter().flatten();
+        let full = entries.filter(|(_, v)| v.as_array().is_some_and(|a| !a.is_empty()));
+        full.map(|(name, _)| name.clone()).collect()
+    }
+
+    fn fails(&self) -> bool {
+        let code = self.assertions["exit_code"].as_i64().unwrap_or(0);
+        code != 0 || self.assertions["should_fail"] == true
+    }
 }
 
 /// How to run the tests of one checkout: the repo, or a submodule in it.
@@ -121,6 +144,9 @@ pub fn load(repo: &Repo, config: Config) -> (Vec<Test>, Vec<(String, String)>) {
                             .command_outside(config.test_command(local, &target)),
                         command: workspace
                             .command_outside(config.single_test_command(local, &target, &d.name)),
+                        checks: d.asserted("outputs"),
+                        custom: d.assertions["custom"].is_object(),
+                        fails: d.fails(),
                         name: d.name,
                         tags: d.tags,
                         inputs: d.inputs,

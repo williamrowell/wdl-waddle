@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use crate::broken::Broken;
 use crate::coverage::Test;
 use crate::diff::Change;
+use crate::exercise::Exercise;
 use crate::flow::Flow;
 use crate::model::{NodeKind, Ref};
 use crate::repo::{DefId, Repo};
@@ -131,6 +132,26 @@ pub fn test(repo: &Repo, t: &Test) -> Value {
         "submodule": t.submodule,
         "command": t.command,
         "targetCommand": t.target_command,
+    })
+}
+
+/// What tests exercise of a task or workflow.
+pub fn exercise(repo: &Repo, id: DefId, e: &Exercise) -> Value {
+    let branches = e.branches.iter().map(|b| {
+        let outcomes: serde_json::Map<String, Value> = b
+            .outcomes
+            .iter()
+            .map(|(name, reach)| (name.to_string(), json!(reach)))
+            .collect();
+        json!({"kind": b.kind, "expression": b.expression, "line": b.line, "covered": outcomes})
+    });
+    let outputs = repo.defs[id].outputs.iter().map(|o| &o.name);
+    let unchecked: Vec<&String> = outputs.filter(|o| !e.checked.contains(*o)).collect();
+    json!({
+        "runs": e.runs,
+        "branches": branches.collect::<Vec<_>>(),
+        "outputs": {"checked": e.checked, "unchecked": unchecked, "testsWithCustomChecks": e.custom},
+        "inputs": {"neverSet": e.never_set, "oneValue": e.one_value},
     })
 }
 

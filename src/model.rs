@@ -109,6 +109,12 @@ pub enum Test {
 }
 
 impl Guard {
+    /// The expression on one line.
+    pub fn text(&self) -> String {
+        let text = self.expr.inner().text().to_string();
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
     /// Whether two statements of one workflow are in the same clause or loop.
     pub fn same(&self, other: &Guard) -> bool {
         let at = |g: &Guard| g.expr.inner().text_range();

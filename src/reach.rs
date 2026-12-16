@@ -20,6 +20,9 @@ use crate::repo::{DefId, Repo};
 
 /// Arrays longer than this are not followed.
 const LONGEST: usize = 256;
+/// Loops are followed item by item up to this many ways through them, and
+/// otherwise once, with what the items have in common.
+const WAYS: usize = 64;
 /// A test with more combinations of inputs than this is not followed.
 const MOST: usize = 100;
 
@@ -76,8 +79,7 @@ impl<'a> Side<'a> {
             Reach::No
         } else if let Some(runs) = combinations(&test.inputs) {
             let mut reached = runs.into_iter().map(|inputs| {
-                let frame = Frame::new(self.repo, target, Vec::new(), self.inputs(target, inputs));
-                self.follow(&frame, &mut reasons)
+                self.follow(&Frame::of_test(self.repo, target, &inputs), &mut reasons)
             });
             let first = reached.next().unwrap_or(Reach::Maybe);
             reached.fold(first, |a, b| match (a, b) {
@@ -99,16 +101,7 @@ impl<'a> Side<'a> {
         }
     }
 
-    fn inputs(&self, target: DefId, given: HashMap<&str, &Json>) -> HashMap<String, Value> {
-        let def = &self.repo.defs[target];
-        let inputs = def.inputs.iter().filter_map(|p| {
-            let json = given.get(p.name.as_str())?;
-            Some((p.name.clone(), read(self.repo, &def.file, json, &p.ty)))
-        });
-        inputs.collect()
-    }
-
-    fn follow(&self, frame: &Frame, reasons: &mut BTreeSet<Reason>) -> Reach {
+    fn follow(&self, frame: &Rc<Frame>, reasons: &mut BTreeSet<Reason>) -> Reach {
         if self.touched.defs.contains(&frame.def) {
             return Reach::Yes;
         }
@@ -121,21 +114,19 @@ impl<'a> Side<'a> {
             if !edited && callee.is_none() {
                 continue;
             }
-            let runs = frame.runs(node, reasons);
-            if runs == Reach::No {
-                continue;
-            }
-            let inner = if edited {
-                Reach::Yes
-            } else {
-                match frame.inside(i) {
-                    Some(inner) => self.follow(&inner, reasons),
-                    None => Reach::Maybe,
+            for (frame, runs) in frame.ways(&node.guards, reasons) {
+                let inner = if edited {
+                    Reach::Yes
+                } else {
+                    match frame.inside(i) {
+                        Some(inner) => self.follow(&inner, reasons),
+                        None => Reach::Maybe,
+                    }
+                };
+                best = best.max(runs.min(inner));
+                if best == Reach::Yes {
+                    return best;
                 }
-            };
-            best = best.max(runs.min(inner));
-            if best == Reach::Yes {
-                break;
             }
         }
         best
@@ -144,7 +135,7 @@ impl<'a> Side<'a> {
 
 /// Every set of inputs a test runs with: one value from each list, where
 /// lists in a `$group` go together. `None` if they can't be worked out.
-fn combinations(inputs: &Json) -> Option<Vec<HashMap<&str, &Json>>> {
+pub(crate) fn combinations(inputs: &Json) -> Option<Vec<HashMap<&str, &Json>>> {
     let mut all = vec![HashMap::new()];
     if inputs.is_null() {
         return Some(all);
@@ -183,7 +174,7 @@ fn combinations(inputs: &Json) -> Option<Vec<HashMap<&str, &Json>>> {
 
 /// What is known of a value.
 #[derive(Clone, Debug, PartialEq)]
-enum Value {
+pub(crate) enum Value {
     /// Nothing, not even that there is one.
     Unknown,
     /// There is a value.
@@ -225,7 +216,7 @@ impl Value {
     }
 
     /// As declared with type `ty`.
-    fn declared(self, ty: &str) -> Value {
+    pub fn declared(self, ty: &str) -> Value {
         match self {
             Value::Unknown | Value::None if !ty.ends_with('?') => Value::Some,
             Value::Int(i) if plain(ty) == "Float" => Value::Float(i as f64),
@@ -246,6 +237,10 @@ impl Value {
     }
 }
 
+fn start(guard: &Guard) -> usize {
+    guard.expr.inner().text_range().start().into()
+}
+
 /// Any one of several values.
 fn any(values: impl IntoIterator<Item = Value>) -> Value {
     values
@@ -254,7 +249,7 @@ fn any(values: impl IntoIterator<Item = Value>) -> Value {
         .unwrap_or(Value::Unknown)
 }
 
-fn plain(ty: &str) -> &str {
+pub(crate) fn plain(ty: &str) -> &str {
     ty.trim_end_matches(['?', '+'])
 }
 
@@ -303,18 +298,38 @@ fn read(repo: &Repo, file: &str, json: &Json, ty: &str) -> Value {
 }
 
 /// One run of a task or workflow.
-struct Frame<'a> {
+pub(crate) struct Frame<'a> {
     repo: &'a Repo,
-    def: DefId,
+    pub def: DefId,
     /// What called it, to notice recursion.
     above: Vec<DefId>,
-    given: HashMap<String, Value>,
+    pub given: HashMap<String, Value>,
+    /// The item that a `scatter` is at, by where its expression starts. Used
+    /// only for statements inside it.
+    items: HashMap<usize, Value>,
     /// What each statement's value is where it stands.
     values: RefCell<HashMap<usize, Value>>,
     inside: RefCell<HashMap<usize, Rc<Frame<'a>>>>,
 }
 
 impl<'a> Frame<'a> {
+    /// One run of a test.
+    pub fn of_test(repo: &'a Repo, target: DefId, inputs: &HashMap<&str, &Json>) -> Rc<Self> {
+        let def = &repo.defs[target];
+        let given = def.inputs.iter().filter_map(|p| {
+            let json = inputs.get(p.name.as_str())?;
+            Some((p.name.clone(), read(repo, &def.file, json, &p.ty)))
+        });
+        Rc::new(Frame::new(repo, target, Vec::new(), given.collect()))
+    }
+
+    /// A run with inputs that nothing is known of.
+    pub fn blank(repo: &'a Repo, def: DefId) -> Rc<Self> {
+        let inputs = repo.defs[def].inputs.iter();
+        let given = inputs.map(|p| (p.name.clone(), Value::Unknown)).collect();
+        Rc::new(Frame::new(repo, def, Vec::new(), given))
+    }
+
     fn new(
         repo: &'a Repo,
         def: DefId,
@@ -326,29 +341,63 @@ impl<'a> Frame<'a> {
             def,
             above,
             given,
+            items: HashMap::new(),
             values: RefCell::default(),
             inside: RefCell::default(),
         }
+    }
+
+    /// The same run, at one item of a `scatter`.
+    fn at(&self, scatter: &Guard, item: Value) -> Rc<Self> {
+        let mut frame = Frame::new(self.repo, self.def, self.above.clone(), self.given.clone());
+        frame.items.clone_from(&self.items);
+        frame.items.insert(start(scatter), item);
+        Rc::new(frame)
     }
 
     fn nodes(&self) -> &'a [Node] {
         &self.repo.defs[self.def].nodes
     }
 
-    /// Whether a statement runs. Adds what keeps it from it, or may do.
-    fn runs(&self, node: &Node, reasons: &mut BTreeSet<Reason>) -> Reach {
-        let mut runs = Reach::Yes;
-        for (i, guard) in node.guards.iter().enumerate() {
-            let passes = self.passes(guard, &node.guards[..i]);
-            if passes != Reach::Yes {
-                reasons.insert(self.reason(guard, passes));
+    /// Each way to get to a place inside `guards`, and how sure it is: one for
+    /// every different item of the `scatter`s. Adds what is in the way.
+    pub fn ways(
+        self: &Rc<Self>,
+        guards: &[Guard],
+        reasons: &mut BTreeSet<Reason>,
+    ) -> Vec<(Rc<Self>, Reach)> {
+        let mut ways = vec![(self.clone(), Reach::Yes)];
+        for (i, guard) in guards.iter().enumerate() {
+            let around = &guards[..i];
+            let mut next = Vec::new();
+            for (frame, sure) in ways {
+                let passes = frame.passes(guard, around);
+                if passes != Reach::Yes {
+                    reasons.insert(frame.reason(guard, passes));
+                }
+                if passes == Reach::No {
+                    continue;
+                }
+                let sure = sure.min(passes);
+                let mut items: Vec<Value> = Vec::new();
+                if let Condition::Scatter(_) = guard.test
+                    && let Value::Array(all) = frame.eval(&guard.expr, around)
+                {
+                    for item in all {
+                        if !items.contains(&item) {
+                            items.push(item);
+                        }
+                    }
+                }
+                if items.len() < 2 || next.len() + items.len() > WAYS {
+                    next.push((frame, sure));
+                } else {
+                    next.extend(items.into_iter().map(|v| (frame.at(guard, v), sure)));
+                }
             }
-            runs = runs.min(passes);
-            if runs == Reach::No {
-                break;
-            }
+            ways = next;
         }
-        runs
+        ways
     }
 
     fn passes(&self, guard: &Guard, around: &[Guard]) -> Reach {
@@ -367,11 +416,10 @@ impl<'a> Frame<'a> {
     }
 
     fn reason(&self, guard: &Guard, passes: Reach) -> Reason {
-        let text = guard.expr.inner().text().to_string();
         Reason {
             file: self.repo.defs[self.def].file.clone(),
             line: guard.line,
-            expression: text.split_whitespace().collect::<Vec<_>>().join(" "),
+            expression: guard.text(),
             is: match guard.test {
                 _ if passes == Reach::Maybe => "unknown",
                 Condition::If(true) => "false",
@@ -382,7 +430,7 @@ impl<'a> Frame<'a> {
     }
 
     /// The run of what a step calls. `None` outside the repo.
-    fn inside(&self, step: usize) -> Option<Rc<Frame<'a>>> {
+    pub fn inside(&self, step: usize) -> Option<Rc<Frame<'a>>> {
         if let Some(frame) = self.inside.borrow().get(&step) {
             return Some(frame.clone());
         }
@@ -409,7 +457,7 @@ impl<'a> Frame<'a> {
     }
 
     /// The value of an input, variable or output where it is declared.
-    fn value(&self, i: usize) -> Value {
+    pub fn value(&self, i: usize) -> Value {
         if let Some(v) = self.values.borrow().get(&i) {
             return v.clone();
         }
@@ -469,6 +517,9 @@ impl<'a> Frame<'a> {
             if let Condition::Scatter(variable) = &guard.test
                 && variable == name
             {
+                if let Some(item) = self.items.get(&start(guard)) {
+                    return item.clone();
+                }
                 return match self.eval(&guard.expr, &around[..i]) {
                     Value::Array(items) => any(items),
                     _ => Value::Unknown,
@@ -514,7 +565,7 @@ impl<'a> Frame<'a> {
     }
 
     /// The value of `expr` in a statement inside `around`.
-    fn eval(&self, expr: &Expr, around: &[Guard]) -> Value {
+    pub fn eval(&self, expr: &Expr, around: &[Guard]) -> Value {
         let eval = |e: &Expr| self.eval(e, around);
         let both = |(a, b): (Expr, Expr)| (eval(&a), eval(&b));
         match expr {

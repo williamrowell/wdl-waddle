@@ -28,6 +28,7 @@ section of a task each line is in.
 | Which image does this task use? Which tasks use this image? | `waddle containers REGEX` |
 | Which tests should I run? | `waddle impact --diff --tests` |
 | What has no tests? | `waddle tests --missing` |
+| What do the tests leave out? | `waddle tests --coverage` |
 
 Where a shared library has many tasks that this repository doesn't use,
 `--called` leaves them out of `list`, `diff`, `impact --diff`, `containers` and
@@ -56,6 +57,16 @@ use `workflow.output`.
    the same as `targetCommand`, it runs the whole target. If the commands don't
    work in this repository, see [Settings](#settings).
 4. `sprocket check` for types and syntax, which waddle doesn't check.
+
+## Adding tests
+
+1. `waddle tests --missing` lists tasks and workflows without any.
+2. `waddle tests --coverage` lists branches that no test takes, outputs that no
+   test checks, and inputs that no test varies. It reads the test files and
+   doesn't run them, so it can't say whether they pass.
+3. Treat the list as places to look, not a target. A branch that is "never
+   reached" or "never true" is usually worth a test; an empty `scatter` or an
+   unset tuning option often isn't. Say which gaps you chose to leave.
 
 ## Reviewing a branch
 

@@ -1618,3 +1618,162 @@ fn called_leaves_out_tasks_that_nothing_calls() {
         assert_eq!(out.status.code(), Some(2));
     }
 }
+
+#[test]
+fn loops_are_followed_item_by_item() {
+    let main = "version 1.2
+import \"lib.wdl\"
+workflow w {
+  input { Array[String] names = []
+    File f }
+  scatter (n in names) {
+    if (n == \"x\") { call lib.a { input: x = f } }
+  }
+  if (length(select_all(a.out)) == 0) { call lib.b { input: x = f } }
+}
+";
+    let repo = Repo::new(&[
+        (
+            "lib.wdl",
+            &format!("version 1.2\n{}{}", task("a"), task("b")),
+        ),
+        ("main.wdl", main),
+        (
+            "main.yaml",
+            "w:
+  - name: some
+    inputs: {f: [f], names: [[p, x, p]]}
+  - name: others
+    inputs: {f: [f], names: [[p, q]]}
+",
+        ),
+    ]);
+    let of = |name, answer| reaching(&repo, &["impact", name], answer);
+    assert_eq!(of("a", "yes"), ["some"]);
+    assert_eq!(of("a", "no"), ["others"]);
+    // what a loop collects is only known as far as its items are alike
+    assert_eq!(of("b", "maybe"), ["some", "others"]);
+}
+
+#[test]
+fn coverage_shows_what_tests_leave_out() {
+    let main = "version 1.2
+import \"lib.wdl\"
+import \"sub.wdl\"
+workflow w {
+  input {
+    File f
+    Boolean fast = true
+    Boolean strict
+    Array[File] more = []
+    String? label
+    Int threads = 2
+  }
+  if (fast) { call sub.inner { input: f = f, n = 1 } }
+  scatter (m in more) { call lib.a { input: x = m } }
+  if (length(more) > 5) {
+    if (strict) { call lib.b { input: x = f } }
+  }
+  if (read_string(f) == \"x\") { call lib.b as late { input: x = f } }
+  if (true) { call lib.b as always { input: x = f } }
+  if (fast) { call lib.b as again { input: x = f } }
+  output {
+    File one = always.out
+    File two = always.log
+  }
+}
+";
+    let sub = "version 1.2
+import \"lib.wdl\"
+workflow inner {
+  input { File f
+    Int n }
+  if (n > 0) { call lib.a { input: x = f } }
+}
+";
+    let lib = ["a", "b", "c"].map(task).concat();
+    let tests = "w:
+  - name: plain
+    inputs: {f: [x], strict: [true], more: [[], [y]]}
+    assertions:
+      outputs: {one: [{Defined: true}], two: []}
+      custom: {look: [one]}
+  - name: slow
+    inputs: {f: [x], strict: [true], fast: [false]}
+";
+    let repo = Repo::new(&[
+        ("lib.wdl", &format!("version 1.2\n{lib}")),
+        ("sub.wdl", sub),
+        ("main.wdl", main),
+        ("main.yaml", tests),
+    ]);
+    let all = || repo.json(&["tests", "--coverage"]);
+    let of = |all: &Value, name: &str| {
+        let mut defs = all.as_array().unwrap().iter();
+        defs.find(|d| d["name"] == name).unwrap()["coverage"].clone()
+    };
+    let v = all();
+    let w = of(&v, "w");
+    let branches: Vec<(String, Value)> = w["branches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| (s(&b["expression"]), b["covered"].clone()))
+        .collect();
+    let covered = |yes, no| serde_json::json!({"true": yes, "false": no});
+    assert_eq!(
+        branches,
+        [
+            // repeated, but one condition; `if (true)` has no other way to go
+            ("fast".to_string(), covered("yes", "yes")),
+            (
+                "more".to_string(),
+                serde_json::json!({"empty": "yes", "one item": "yes", "several items": "no"})
+            ),
+            ("length(more) > 5".to_string(), covered("no", "yes")),
+            ("strict".to_string(), covered("no", "no")),
+            (
+                "read_string(f) == \"x\"".to_string(),
+                covered("maybe", "maybe")
+            ),
+        ]
+    );
+    assert_eq!(
+        w["outputs"],
+        serde_json::json!({"checked": ["one"], "unchecked": ["two"], "testsWithCustomChecks": 1})
+    );
+    assert_eq!(
+        w["inputs"],
+        serde_json::json!({"neverSet": ["label", "threads"], "oneValue": {"strict": true}})
+    );
+    // run only through `w`
+    let inner = of(&v, "inner");
+    assert_eq!(inner["runs"], "yes");
+    assert_eq!(inner["branches"][0]["covered"], covered("yes", "no"));
+    assert_eq!(of(&v, "a")["runs"], "yes");
+    assert_eq!(of(&v, "c")["runs"], "no");
+
+    let out = repo.text(&["tests", "--coverage"]);
+    for part in [
+        "  branches: 5 of 11 covered, 2 unknown until run\n",
+        "`more` is never several items  main.wdl:14\n",
+        "`strict` is never reached  main.wdl:16\n",
+        "`read_string(f) == \"x\"` can't be told without a run  main.wdl:18\n",
+        "outputs checked: 1 of 2, not counting custom checks in 1 test\n    never checked: two\n",
+        "inputs never set: label, threads\n",
+        "inputs that never vary: strict = true\n",
+        "task c  lib.wdl:18\n  no test runs it\n",
+    ] {
+        assert!(out.contains(part), "{part}\n{out}");
+    }
+
+    // one that should fail may stop before it gets anywhere
+    repo.write(
+        "main.yaml",
+        &format!("{tests}    assertions: {{should_fail: true}}\n"),
+    );
+    let w = of(&all(), "w");
+    assert_eq!(w["branches"][0]["covered"], covered("yes", "maybe"));
+    let out = repo.run(&["tests", "--coverage", "--missing"]);
+    assert_eq!(out.status.code(), Some(2));
+}

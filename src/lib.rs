@@ -4,6 +4,7 @@ pub mod config;
 pub mod containers;
 pub mod coverage;
 pub mod diff;
+pub mod exercise;
 pub mod flow;
 pub mod history;
 pub mod json;
